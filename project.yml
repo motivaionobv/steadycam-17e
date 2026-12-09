@@ -1,0 +1,27 @@
+name: SteadyCam
+options:
+  bundleIdPrefix: com.steadycam17e
+  deploymentTarget:
+    iOS: "18.0"
+  developmentLanguage: es
+targets:
+  SteadyCam:
+    type: application
+    platform: iOS
+    sources:
+      - SteadyCam
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.steadycam17e.app
+        PRODUCT_NAME: SteadyCam
+        INFOPLIST_FILE: SteadyCam/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""

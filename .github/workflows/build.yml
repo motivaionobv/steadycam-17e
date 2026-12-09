@@ -1,0 +1,55 @@
+name: Compilar SteadyCam
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Generar proyecto de Xcode
+        run: xcodegen generate
+
+      - name: Compilar (sin firmar)
+        run: |
+          set -o pipefail
+          xcodebuild -project SteadyCam.xcodeproj -scheme SteadyCam \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee xcodebuild.log | grep -E "error:|warning: .*deprecated|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/SteadyCam.app
+
+      - name: Mostrar errores
+        if: failure()
+        run: grep -E "error:" xcodebuild.log | head -50 || true
+
+      - name: Crear IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/SteadyCam.app Payload/
+          zip -qry SteadyCam.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SteadyCam-ipa
+          path: SteadyCam.ipa
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ultima -y --cleanup-tag || true
+          gh release create ultima SteadyCam.ipa \
+            --title "SteadyCam 17e (última versión)" \
+            --notes "Descarga SteadyCam.ipa e instálala con Sideloadly. Compilación ${{ github.run_number }}."

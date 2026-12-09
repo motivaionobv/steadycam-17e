@@ -1,0 +1,396 @@
+import AVFoundation
+import Photos
+import UIKit
+
+/// Controla la cámara trasera: formato, estabilización, audio y grabación.
+final class CameraManager: NSObject, ObservableObject {
+    let session = AVCaptureSession()
+
+    @Published var isRecording = false
+    @Published var elapsed: TimeInterval = 0
+    @Published var message: String?
+    @Published var permissionDenied = false
+    @Published var appliedStabilization = ""
+    @Published var showingOriginal = false
+    @Published var processingProgress: Double?
+    @Published var isFront = false
+
+    private let sessionQueue = DispatchQueue(label: "steadycam.session")
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private var videoInput: AVCaptureDeviceInput?
+    private var audioInput: AVCaptureDeviceInput?
+    private var config: CaptureConfig?
+    private var started = false
+
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var videoDevice: AVCaptureDevice?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+
+    private var pendingPost: ProcessOptions?
+    private var pendingKeepOriginal = false
+
+    private var timer: Timer?
+    private var startDate: Date?
+
+    override init() {
+        super.init()
+        session.automaticallyConfiguresApplicationAudioSession = false
+    }
+
+    // MARK: - Arranque y configuración
+
+    func start(with config: CaptureConfig) {
+        guard !started else { return }
+        started = true
+        Task {
+            let camOK = await AVCaptureDevice.requestAccess(for: .video)
+            let micOK = await AVCaptureDevice.requestAccess(for: .audio)
+            guard camOK else {
+                await MainActor.run { self.permissionDenied = true }
+                return
+            }
+            sessionQueue.async {
+                self.configure(config, audioAllowed: micOK)
+                if !self.session.isRunning { self.session.startRunning() }
+            }
+        }
+    }
+
+    /// Aplica ajustes nuevos (calidad, estabilización, audio). No se usa mientras se graba.
+    func apply(_ config: CaptureConfig) {
+        guard started, !movieOutput.isRecording else { return }
+        sessionQueue.async {
+            guard self.config != config else { return }
+            self.configure(config, audioAllowed: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        }
+    }
+
+    private func configure(_ c: CaptureConfig, audioAllowed: Bool) {
+        config = c
+        session.beginConfiguration()
+        session.sessionPreset = .inputPriority
+
+        let position: AVCaptureDevice.Position = c.front ? .front : .back
+        if videoInput?.device.position != position {
+            if let old = videoInput {
+                session.removeInput(old)
+                videoInput = nil
+            }
+            if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+               let input = try? AVCaptureDeviceInput(device: device),
+               session.canAddInput(input) {
+                session.addInput(input)
+                videoInput = input
+                DispatchQueue.main.async {
+                    self.isFront = position == .front
+                    self.videoDevice = device
+                    self.rotationObservation = nil
+                    self.rotationCoordinator = nil
+                    self.setupRotationIfPossible()
+                }
+            }
+        }
+
+        if audioAllowed {
+            configureAudioSession(c)
+            if audioInput == nil,
+               let mic = AVCaptureDevice.default(for: .audio),
+               let input = try? AVCaptureDeviceInput(device: mic),
+               session.canAddInput(input) {
+                session.addInput(input)
+                audioInput = input
+            }
+            if let audioInput { applyWindReduction(c, to: audioInput) }
+        }
+
+        if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
+            session.addOutput(movieOutput)
+        }
+
+        if let device = videoInput?.device { applyFormat(c, to: device) }
+
+        if let conn = movieOutput.connection(with: .video),
+           movieOutput.availableVideoCodecTypes.contains(.hevc) {
+            movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: conn)
+        }
+
+        applyStabilization(c)
+        session.commitConfiguration()
+        DispatchQueue.main.async { self.updatePreviewStabilization() }
+    }
+
+    /// Elige un formato de 8 bits (SDR) con la resolución y fps pedidos y la mejor estabilización.
+    private func applyFormat(_ c: CaptureConfig, to device: AVCaptureDevice) {
+        let candidates = device.formats.filter { f in
+            let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            let sub = CMFormatDescriptionGetMediaSubType(f.formatDescription)
+            let eightBit = sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let fpsOK = f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(c.quality.fps) }
+            return dims.width == c.quality.width && eightBit && fpsOK
+        }
+        let fps = c.night ? min(30, c.quality.fps) : c.quality.fps
+        let fallback = device.formats.filter { f in
+            let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return dims.width == 1920 && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30 }
+        }
+        func score(_ f: AVCaptureDevice.Format) -> Int {
+            var s = 0
+            if f.isVideoStabilizationModeSupported(.cinematicExtendedEnhanced) { s += 8 }
+            if f.isVideoStabilizationModeSupported(.cinematicExtended) { s += 4 }
+            if f.isVideoStabilizationModeSupported(.cinematic) { s += 2 }
+            if !f.isVideoBinned { s += 1 }
+            return s
+        }
+        guard let format = candidates.max(by: { score($0) < score($1) })
+                ?? fallback.max(by: { score($0) < score($1) }) else {
+            DispatchQueue.main.async { self.message = "Esta cámara no admite \(c.quality.label)" }
+            return
+        }
+        if candidates.isEmpty {
+            DispatchQueue.main.async { self.message = "Esta cámara no admite \(c.quality.label): se usa HD" }
+        }
+        let maxFps = format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 30
+        let finalFps = min(Double(fps), maxFps)
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            let frame = CMTime(value: 1, timescale: CMTimeScale(finalFps))
+            device.activeVideoMinFrameDuration = frame
+            device.activeVideoMaxFrameDuration = frame
+            if format.isVideoHDRSupported {
+                device.automaticallyAdjustsVideoHDREnabled = false
+                device.isVideoHDREnabled = false
+            }
+            if format.supportedColorSpaces.contains(.sRGB) {
+                device.activeColorSpace = .sRGB
+            }
+            if device.isLowLightBoostSupported {
+                device.automaticallyEnablesLowLightBoostWhenAvailable = c.night
+            }
+            device.unlockForConfiguration()
+        } catch {
+            DispatchQueue.main.async { self.message = "No se pudo configurar la cámara" }
+        }
+    }
+
+    private func applyStabilization(_ c: CaptureConfig) {
+        guard let conn = movieOutput.connection(with: .video),
+              conn.isVideoStabilizationSupported,
+              let format = videoInput?.device.activeFormat else { return }
+        let wanted: [AVCaptureVideoStabilizationMode] = c.strength == .extreme
+            ? [.cinematicExtendedEnhanced, .cinematicExtended, .cinematic, .standard]
+            : [.cinematic, .standard]
+        let mode = wanted.first { format.isVideoStabilizationModeSupported($0) } ?? .auto
+        conn.preferredVideoStabilizationMode = mode
+        let front = c.front
+        let name: String
+        switch mode {
+        case .cinematicExtendedEnhanced: name = "Extrema+"
+        case .cinematicExtended: name = "Extrema"
+        case .cinematic: name = "Cine"
+        case .standard: name = "Estándar"
+        default: name = "Auto"
+        }
+        DispatchQueue.main.async { self.appliedStabilization = front ? "\(name) + software" : name }
+    }
+
+    // MARK: - Audio
+
+    private func configureAudioSession(_ c: CaptureConfig) {
+        let s = AVAudioSession.sharedInstance()
+        do {
+            try s.setCategory(.playAndRecord, mode: .videoRecording,
+                              options: [.allowBluetooth, .mixWithOthers, .defaultToSpeaker])
+            try s.setActive(true)
+            let externalTypes: [AVAudioSession.Port] = [.usbAudio, .bluetoothHFP, .headsetMic, .lineIn]
+            if c.externalMic,
+               let ext = s.availableInputs?.first(where: { externalTypes.contains($0.portType) }) {
+                try s.setPreferredInput(ext)
+                return
+            }
+            guard let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
+            try s.setPreferredInput(builtIn)
+            if c.stereo,
+               let source = builtIn.dataSources?.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }) {
+                try source.setPreferredPolarPattern(.stereo)
+                try builtIn.setPreferredDataSource(source)
+            }
+        } catch {
+            print("Audio: \(error)")
+        }
+    }
+
+    private func applyWindReduction(_ c: CaptureConfig, to input: AVCaptureDeviceInput) {
+        if #available(iOS 26.0, *) {
+            if input.isWindNoiseRemovalSupported {
+                input.isWindNoiseRemovalEnabled = c.windReduction
+            }
+        }
+    }
+
+    private func setStereoOrientation(for angle: CGFloat) {
+        guard config?.stereo == true else { return }
+        let orientation: AVAudioSession.StereoOrientation
+        switch Int(angle) {
+        case 0: orientation = .landscapeRight
+        case 180: orientation = .landscapeLeft
+        case 270: orientation = .portraitUpsideDown
+        default: orientation = .portrait
+        }
+        try? AVAudioSession.sharedInstance().setPreferredInputOrientation(orientation)
+    }
+
+    // MARK: - Vista previa
+
+    func attach(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        setupRotationIfPossible()
+    }
+
+    private func setupRotationIfPossible() {
+        guard rotationCoordinator == nil, let layer = previewLayer, let device = videoDevice else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+        rotationCoordinator = coordinator
+        layer.connection?.videoRotationAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+        rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak layer] coord, _ in
+            DispatchQueue.main.async {
+                layer?.connection?.videoRotationAngle = coord.videoRotationAngleForHorizonLevelPreview
+            }
+        }
+        updatePreviewStabilization()
+    }
+
+    /// Antes/después: muestra el visor sin estabilizar mientras se mantiene pulsado.
+    func setShowingOriginal(_ original: Bool) {
+        showingOriginal = original
+        updatePreviewStabilization()
+    }
+
+    private func updatePreviewStabilization() {
+        guard let conn = previewLayer?.connection, conn.isVideoStabilizationSupported else { return }
+        conn.preferredVideoStabilizationMode = showingOriginal ? .off : .previewOptimized
+    }
+
+    // MARK: - Grabación
+
+    func toggleRecording(post: ProcessOptions?, keepOriginal: Bool) {
+        guard processingProgress == nil else { return }
+        if movieOutput.isRecording {
+            sessionQueue.async { self.movieOutput.stopRecording() }
+            return
+        }
+        pendingPost = post
+        pendingKeepOriginal = keepOriginal
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+        sessionQueue.async {
+            if let conn = self.movieOutput.connection(with: .video), conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
+            }
+            self.setStereoOrientation(for: angle)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("mov")
+            self.movieOutput.startRecording(to: url, recordingDelegate: self)
+        }
+    }
+
+    private func startTimer() {
+        startDate = Date()
+        elapsed = 0
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, let start = self.startDate else { return }
+            self.elapsed = Date().timeIntervalSince(start)
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+        startDate = nil
+    }
+}
+
+extension CameraManager: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        DispatchQueue.main.async {
+            self.isRecording = true
+            self.startTimer()
+        }
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async {
+            self.isRecording = false
+            self.stopTimer()
+        }
+        var ok = true
+        if let error = error as NSError? {
+            ok = (error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
+        }
+        guard ok else {
+            DispatchQueue.main.async { self.message = "La grabación falló" }
+            try? FileManager.default.removeItem(at: outputFileURL)
+            return
+        }
+        Task { @MainActor in
+            let post = self.pendingPost
+            let keep = self.pendingKeepOriginal
+            var originalSaved = false
+            do {
+                if let post {
+                    self.processingProgress = 0
+                    let result: URL
+                    do {
+                        result = try await VideoProcessor.process(input: outputFileURL, options: post) { value in
+                            Task { @MainActor in self.processingProgress = value }
+                        }
+                    } catch {
+                        // Si falla la mejora, se guarda al menos el original.
+                        self.processingProgress = nil
+                        try await PhotoSaver.saveVideo(outputFileURL)
+                        self.message = "No se pudo mejorar; se guardó el original"
+                        try? FileManager.default.removeItem(at: outputFileURL)
+                        return
+                    }
+                    self.processingProgress = nil
+                    if keep {
+                        try await PhotoSaver.saveVideo(outputFileURL)
+                        originalSaved = true
+                    }
+                    try await PhotoSaver.saveVideo(result)
+                    try? FileManager.default.removeItem(at: result)
+                } else {
+                    try await PhotoSaver.saveVideo(outputFileURL)
+                    originalSaved = true
+                }
+                self.message = "Vídeo guardado en Fotos"
+            } catch {
+                self.processingProgress = nil
+                if !originalSaved, !(error is PhotoSaver.Denied) {
+                    try? await PhotoSaver.saveVideo(outputFileURL)
+                }
+                self.message = error.localizedDescription
+            }
+            try? FileManager.default.removeItem(at: outputFileURL)
+        }
+    }
+}
+
+enum PhotoSaver {
+    struct Denied: LocalizedError {
+        var errorDescription: String? { "Permite a SteadyCam añadir vídeos en Ajustes > Privacidad > Fotos" }
+    }
+
+    static func saveVideo(_ url: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { throw Denied() }
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.addResource(with: .video, fileURL: url, options: nil)
+        }
+    }
+}
