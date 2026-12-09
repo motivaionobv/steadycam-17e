@@ -85,7 +85,7 @@ enum VideoProcessor {
         let finalTimes = times
         let finalCorrections = corrections
 
-        let composition = AVMutableVideoComposition(asset: asset) { request in
+        let composition = try await AVMutableVideoComposition.videoComposition(with: asset) { request in
             let src = request.sourceImage
             let ext = src.extent
             var img = src
@@ -127,23 +127,21 @@ enum VideoProcessor {
             throw Failure(errorDescription: "No se puede exportar este vídeo")
         }
         exporter.videoComposition = composition
-        exporter.outputURL = output
-        exporter.outputFileType = .mov
         if let trim = options.trim { exporter.timeRange = trim }
 
         let poll = Task {
-            while !Task.isCancelled {
-                progress(analysisShare + Double(exporter.progress) * (1 - analysisShare))
-                try? await Task.sleep(nanoseconds: 200_000_000)
+            for await state in exporter.states(updateInterval: 0.2) {
+                if case .exporting(let p) = state {
+                    progress(analysisShare + p.fractionCompleted * (1 - analysisShare))
+                }
             }
         }
         defer { poll.cancel() }
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            exporter.exportAsynchronously { cont.resume() }
-        }
-        guard exporter.status == .completed else {
-            throw Failure(errorDescription: exporter.error?.localizedDescription ?? "La exportación falló")
+        do {
+            try await exporter.export(to: output, as: .mov)
+        } catch {
+            throw Failure(errorDescription: "La exportación falló: \(error.localizedDescription)")
         }
         progress(1)
         return output
@@ -246,7 +244,11 @@ enum VideoProcessor {
                 guard let pixels = CMSampleBufferGetImageBuffer(sample) else { return false }
                 let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
 
-                var img = CIImage(cvPixelBuffer: pixels).transformed(by: transform)
+                // preferredTransform usa ejes de UIKit (y hacia abajo); Core Image tiene y hacia arriba.
+                // Se invierte el eje y antes y después para que el giro salga en el sentido correcto.
+                let flip = CGAffineTransform(scaleX: 1, y: -1)
+                var img = CIImage(cvPixelBuffer: pixels)
+                    .transformed(by: flip).transformed(by: transform).transformed(by: flip)
                 img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
 
                 if options.followFace {

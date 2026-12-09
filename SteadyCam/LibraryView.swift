@@ -70,6 +70,7 @@ final class LibraryModel: ObservableObject {
     func process(_ id: UUID, options base: ProcessOptions) async {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         let item = items[index]
+        if case .processing = item.status { return }
         update(id) { $0.status = .processing(0) }
         do {
             var options = base
@@ -309,7 +310,11 @@ struct ItemDetailView: View {
             Label("Mejorar vídeo", systemImage: "wand.and.stars").frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
-        .disabled(model.isBusy)
+        .disabled(model.isBusy || !hasAnyOption)
+    }
+
+    private var hasAnyOption: Bool {
+        options.stabilize || options.followFace || options.denoise || options.blurBackground
     }
 
     private func labeledPlayer(_ player: AVPlayer, _ title: String) -> some View {

@@ -20,7 +20,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var config: CaptureConfig?
+    private var latestConfig: CaptureConfig?
     private var started = false
+    private var isStartingRecording = false
 
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
     private var videoDevice: AVCaptureDevice?
@@ -36,6 +38,8 @@ final class CameraManager: NSObject, ObservableObject {
     override init() {
         super.init()
         session.automaticallyConfiguresApplicationAudioSession = false
+        // Si no, la sesión puede volver a poner P3/HDR y anular el sRGB elegido.
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
     }
 
     // MARK: - Arranque y configuración
@@ -43,6 +47,7 @@ final class CameraManager: NSObject, ObservableObject {
     func start(with config: CaptureConfig) {
         guard !started else { return }
         started = true
+        latestConfig = config
         Task {
             let camOK = await AVCaptureDevice.requestAccess(for: .video)
             let micOK = await AVCaptureDevice.requestAccess(for: .audio)
@@ -50,8 +55,9 @@ final class CameraManager: NSObject, ObservableObject {
                 await MainActor.run { self.permissionDenied = true }
                 return
             }
+            let current = await MainActor.run { self.latestConfig ?? config }
             sessionQueue.async {
-                self.configure(config, audioAllowed: micOK)
+                self.configure(current, audioAllowed: micOK)
                 if !self.session.isRunning { self.session.startRunning() }
             }
         }
@@ -59,9 +65,11 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// Aplica ajustes nuevos (calidad, estabilización, audio). No se usa mientras se graba.
     func apply(_ config: CaptureConfig) {
+        latestConfig = config
         guard started, !movieOutput.isRecording else { return }
         sessionQueue.async {
-            guard self.config != config else { return }
+            // Aún sin configurar: start() usará latestConfig.
+            guard let current = self.config, current != config else { return }
             self.configure(config, audioAllowed: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
         }
     }
@@ -202,7 +210,7 @@ final class CameraManager: NSObject, ObservableObject {
         let s = AVAudioSession.sharedInstance()
         do {
             try s.setCategory(.playAndRecord, mode: .videoRecording,
-                              options: [.allowBluetooth, .mixWithOthers, .defaultToSpeaker])
+                              options: [.allowBluetoothHFP, .mixWithOthers, .defaultToSpeaker])
             try s.setActive(true)
             let externalTypes: [AVAudioSession.Port] = [.usbAudio, .bluetoothHFP, .headsetMic, .lineIn]
             if c.externalMic,
@@ -276,15 +284,24 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Grabación
 
     func toggleRecording(post: ProcessOptions?, keepOriginal: Bool) {
-        guard processingProgress == nil else { return }
+        guard processingProgress == nil, !isStartingRecording else { return }
         if movieOutput.isRecording {
             sessionQueue.async { self.movieOutput.stopRecording() }
             return
         }
+        isStartingRecording = true
         pendingPost = post
         pendingKeepOriginal = keepOriginal
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         sessionQueue.async {
+            guard self.session.isRunning, !self.movieOutput.isRecording,
+                  self.movieOutput.connection(with: .video) != nil else {
+                DispatchQueue.main.async {
+                    self.isStartingRecording = false
+                    self.message = "La cámara aún no está lista"
+                }
+                return
+            }
             if let conn = self.movieOutput.connection(with: .video), conn.isVideoRotationAngleSupported(angle) {
                 conn.videoRotationAngle = angle
             }
@@ -316,6 +333,7 @@ final class CameraManager: NSObject, ObservableObject {
 extension CameraManager: AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
         DispatchQueue.main.async {
+            self.isStartingRecording = false
             self.isRecording = true
             self.startTimer()
         }
@@ -324,6 +342,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
                     from connections: [AVCaptureConnection], error: Error?) {
         DispatchQueue.main.async {
+            self.isStartingRecording = false
             self.isRecording = false
             self.stopTimer()
         }
