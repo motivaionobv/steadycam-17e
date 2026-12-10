@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreMotion
+import UIKit
 
 /// Cuadrícula de tercios.
 struct GridOverlay: View {
@@ -73,5 +74,44 @@ struct LevelIndicator: View {
         .animation(.easeOut(duration: 0.1), value: deviation)
         .onAppear { motion.start() }
         .onDisappear { motion.stop() }
+    }
+}
+
+/// Giro que deben tener los iconos para verse rectos (como en la cámara del iPhone).
+final class DeviceRotation: ObservableObject {
+    @Published var degrees: Double = 0
+    private var observer: NSObjectProtocol?
+
+    init() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        observer = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.update()
+        }
+        update()
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
+
+    private func update() {
+        // Boca arriba, boca abajo o al revés: se deja el giro que había.
+        switch UIDevice.current.orientation {
+        case .portrait: degrees = 0
+        case .landscapeLeft: degrees = 90
+        case .landscapeRight: degrees = -90
+        default: break
+        }
+    }
+}
+
+extension View {
+    /// Gira el contenido para que se lea recto con el iPhone en horizontal.
+    func uprightRotation(_ degrees: Double) -> some View {
+        rotationEffect(.degrees(degrees))
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: degrees)
     }
 }

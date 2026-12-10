@@ -6,13 +6,18 @@ struct RootView: View {
     @StateObject private var camera = CameraManager()
     @State private var showSettings = false
     @State private var showLibrary = false
+    @StateObject private var rotation = DeviceRotation()
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            CameraPreview(camera: camera)
+            CameraPreview(camera: camera, split: camera.splitActive && !camera.showingOriginal)
                 .ignoresSafeArea()
+
+            if camera.splitActive && !camera.showingOriginal {
+                SplitOverlay(rotation: rotation.degrees).allowsHitTesting(false)
+            }
 
             if settings.showGrid { GridOverlay().allowsHitTesting(false) }
             if settings.showLevel { LevelIndicator().allowsHitTesting(false) }
@@ -55,6 +60,7 @@ struct RootView: View {
         }
         .onAppear { camera.start(with: settings.captureConfig) }
         .onChange(of: settings.captureConfig) { _, newValue in camera.apply(newValue) }
+        .onChange(of: settings.showCompare) { _, on in if !on && camera.splitActive { camera.setSplit(false) } }
         .sheet(isPresented: $showSettings) { SettingsView().environmentObject(settings) }
         .sheet(isPresented: $showLibrary) { LibraryView().environmentObject(settings) }
     }
@@ -74,6 +80,7 @@ struct RootView: View {
                 }
             } label: {
                 Chip(text: settings.quality.label, icon: "film")
+                    .uprightRotation(rotation.degrees)
             }
             .disabled(camera.isRecording)
 
@@ -84,6 +91,7 @@ struct RootView: View {
                 Chip(text: settings.strength.label,
                      icon: settings.strength == .extreme ? "figure.run" : "hand.raised",
                      highlighted: settings.strength == .extreme)
+                    .uprightRotation(rotation.degrees)
             }
             .disabled(camera.isRecording)
 
@@ -91,6 +99,7 @@ struct RootView: View {
 
             if settings.showStatus {
                 StatusView(isRecording: camera.isRecording, elapsed: camera.elapsed)
+                    .uprightRotation(rotation.degrees)
             }
         }
         .padding(.horizontal, 16)
@@ -102,19 +111,19 @@ struct RootView: View {
     private var sideButtons: some View {
         VStack(spacing: 12) {
             SideToggle(icon: "arrow.triangle.2.circlepath.camera", label: "Cámara",
-                       isOn: settings.frontCamera) {
+                       isOn: settings.frontCamera, rotation: rotation.degrees) {
                 settings.frontCamera.toggle()
                 Haptics.tap(settings.haptics, style: .light)
                 camera.message = settings.frontCamera
                     ? (settings.selfieFollow ? "Selfie: sigue tu cara y estabiliza" : "Selfie estabilizado")
                     : "Cámara trasera"
             }
-            SideToggle(icon: "moon.stars.fill", label: "Noche", isOn: settings.nightMode) {
+            SideToggle(icon: "moon.stars.fill", label: "Noche", isOn: settings.nightMode, rotation: rotation.degrees) {
                 settings.nightMode.toggle()
                 Haptics.tap(settings.haptics, style: .light)
                 camera.message = settings.nightMode ? "Modo noche: menos grano (máx. 30 fps)" : "Modo noche desactivado"
             }
-            SideToggle(icon: "camera.aperture", label: "Fondo", isOn: settings.backgroundBlur) {
+            SideToggle(icon: "camera.aperture", label: "Fondo", isOn: settings.backgroundBlur, rotation: rotation.degrees) {
                 settings.backgroundBlur.toggle()
                 Haptics.tap(settings.haptics, style: .light)
                 camera.message = settings.backgroundBlur ? "Fondo desenfocado al guardar" : "Desenfoque desactivado"
@@ -135,6 +144,21 @@ struct RootView: View {
                 }
                 Spacer()
                 if settings.showCompare {
+                    Button {
+                        Haptics.tap(settings.haptics, style: .light)
+                        camera.setSplit(!camera.splitActive)
+                    } label: {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(camera.splitActive ? .black : .white)
+                            .frame(width: 34, height: 30)
+                            .background(camera.splitActive ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.ultraThinMaterial),
+                                        in: Capsule())
+                            .uprightRotation(rotation.degrees)
+                    }
+                    .accessibilityLabel("Pantalla partida antes y después")
+                    .accessibilityValue(camera.splitActive ? "activada" : "desactivada")
+
                     Text(camera.showingOriginal ? "ORIGINAL" : "Mantén para ver original")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(camera.showingOriginal ? Theme.accent : .white)
@@ -149,7 +173,7 @@ struct RootView: View {
             .padding(.horizontal, 20)
 
             HStack {
-                CircleButton(icon: "wand.and.stars") {
+                CircleButton(icon: "wand.and.stars", rotation: rotation.degrees) {
                     Haptics.tap(settings.haptics, style: .light)
                     showLibrary = true
                 }
@@ -164,7 +188,7 @@ struct RootView: View {
 
                 Spacer()
 
-                CircleButton(icon: "gearshape") {
+                CircleButton(icon: "gearshape", rotation: rotation.degrees) {
                     Haptics.tap(settings.haptics, style: .light)
                     showSettings = true
                 }
@@ -180,10 +204,41 @@ struct RootView: View {
 
 // MARK: - Componentes
 
+/// Línea central y etiquetas de la pantalla partida.
+struct SplitOverlay: View {
+    let rotation: Double
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Rectangle()
+                    .fill(Color.white.opacity(0.85))
+                    .frame(width: 2, height: geo.size.height)
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                tag("Original", color: .white)
+                    .position(x: geo.size.width * 0.25, y: geo.size.height * 0.5)
+                tag("SteadyCam", color: Theme.accent)
+                    .position(x: geo.size.width * 0.75, y: geo.size.height * 0.5)
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private func tag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.bold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(.black.opacity(0.45), in: Capsule())
+            .uprightRotation(rotation)
+    }
+}
+
 struct SideToggle: View {
     let icon: String
     let label: String
     let isOn: Bool
+    var rotation: Double = 0
     let action: () -> Void
 
     var body: some View {
@@ -196,6 +251,7 @@ struct SideToggle: View {
                     .background(isOn ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.ultraThinMaterial), in: Circle())
                 Text(label).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
             }
+            .uprightRotation(rotation)
         }
         .accessibilityLabel(label)
         .accessibilityValue(isOn ? "activado" : "desactivado")
@@ -235,6 +291,7 @@ struct Chip: View {
 
 struct CircleButton: View {
     let icon: String
+    var rotation: Double = 0
     let action: () -> Void
 
     var body: some View {
@@ -242,6 +299,7 @@ struct CircleButton: View {
             Image(systemName: icon)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(.white)
+                .uprightRotation(rotation)
                 .frame(width: 52, height: 52)
                 .background(.ultraThinMaterial, in: Circle())
         }
@@ -332,19 +390,46 @@ struct PermissionView: View {
 final class PreviewUIView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+    /// Segunda vista previa (sin estabilizar) que solo se ve en la mitad izquierda.
+    let splitLayer = AVCaptureVideoPreviewLayer()
+    private let splitMask = CALayer()
+
+    func setupSplit(session: AVCaptureSession) {
+        splitLayer.setSessionWithNoConnection(session)
+        splitLayer.videoGravity = .resizeAspect
+        splitMask.backgroundColor = UIColor.black.cgColor
+        splitLayer.mask = splitMask
+        splitLayer.isHidden = true
+        layer.addSublayer(splitLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        splitLayer.frame = bounds
+        splitMask.frame = CGRect(x: 0, y: 0, width: bounds.width / 2, height: bounds.height)
+        CATransaction.commit()
+    }
 }
 
 struct CameraPreview: UIViewRepresentable {
     let camera: CameraManager
+    let split: Bool
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
         view.backgroundColor = .black
         view.previewLayer.session = camera.session
         view.previewLayer.videoGravity = .resizeAspect
+        view.setupSplit(session: camera.session)
         camera.attach(view.previewLayer)
+        camera.attachSplit(view.splitLayer)
         return view
     }
 
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        uiView.splitLayer.isHidden = !split
+    }
 }

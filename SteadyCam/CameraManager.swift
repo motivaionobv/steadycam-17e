@@ -14,6 +14,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var showingOriginal = false
     @Published var processingProgress: Double?
     @Published var isFront = false
+    /// Pantalla partida en directo: mitad izquierda sin estabilizar, derecha estabilizada.
+    @Published var splitActive = false
 
     private let sessionQueue = DispatchQueue(label: "steadycam.session")
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -25,6 +27,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var isStartingRecording = false
 
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private weak var splitLayer: AVCaptureVideoPreviewLayer?
+    private var splitConnection: AVCaptureConnection?
+    private var wantsSplit = false
     private var videoDevice: AVCaptureDevice?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObservation: NSKeyValueObservation?
@@ -83,6 +88,10 @@ final class CameraManager: NSObject, ObservableObject {
         let position: AVCaptureDevice.Position = c.front ? .front : .back
         if videoInput?.device.position != position {
             if let old = videoInput {
+                if let split = splitConnection {
+                    session.removeConnection(split)
+                    splitConnection = nil
+                }
                 session.removeInput(old)
                 videoInput = nil
             }
@@ -125,6 +134,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         applyStabilization(c)
+        if wantsSplit { connectSplit() }
         session.commitConfiguration()
         DispatchQueue.main.async { self.updatePreviewStabilization() }
     }
@@ -263,12 +273,60 @@ final class CameraManager: NSObject, ObservableObject {
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
         rotationCoordinator = coordinator
         layer.connection?.videoRotationAngle = coordinator.videoRotationAngleForHorizonLevelPreview
-        rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak layer] coord, _ in
+        rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self, weak layer] coord, _ in
             DispatchQueue.main.async {
-                layer?.connection?.videoRotationAngle = coord.videoRotationAngleForHorizonLevelPreview
+                let angle = coord.videoRotationAngleForHorizonLevelPreview
+                layer?.connection?.videoRotationAngle = angle
+                if let split = self?.splitLayer?.connection, split.isVideoRotationAngleSupported(angle) {
+                    split.videoRotationAngle = angle
+                }
             }
         }
         updatePreviewStabilization()
+    }
+
+    // MARK: - Pantalla partida
+
+    func attachSplit(_ layer: AVCaptureVideoPreviewLayer) {
+        splitLayer = layer
+    }
+
+    /// Activa o quita la pantalla partida. Si el iPhone no la admite, avisa y no hace nada.
+    func setSplit(_ on: Bool) {
+        sessionQueue.async {
+            self.wantsSplit = on
+            self.session.beginConfiguration()
+            if on {
+                self.connectSplit()
+            } else if let split = self.splitConnection {
+                self.session.removeConnection(split)
+                self.splitConnection = nil
+            }
+            self.session.commitConfiguration()
+            let active = self.splitConnection != nil
+            if on && !active { self.wantsSplit = false }
+            DispatchQueue.main.async {
+                self.splitActive = active
+                if on && !active {
+                    self.message = "Tu iPhone no permite pantalla partida: mantén pulsado para ver el original"
+                }
+                if active, let angle = self.previewLayer?.connection?.videoRotationAngle,
+                   let conn = self.splitLayer?.connection, conn.isVideoRotationAngleSupported(angle) {
+                    conn.videoRotationAngle = angle
+                }
+            }
+        }
+    }
+
+    /// Conecta la segunda vista previa (sin estabilizar). Llamar dentro de begin/commitConfiguration.
+    private func connectSplit() {
+        guard splitConnection == nil, let layer = splitLayer,
+              let port = videoInput?.ports.first(where: { $0.mediaType == .video }) else { return }
+        let conn = AVCaptureConnection(inputPort: port, videoPreviewLayer: layer)
+        guard session.canAddConnection(conn) else { return }
+        session.addConnection(conn)
+        if conn.isVideoStabilizationSupported { conn.preferredVideoStabilizationMode = .off }
+        splitConnection = conn
     }
 
     /// Antes/después: muestra el visor sin estabilizar mientras se mantiene pulsado.
