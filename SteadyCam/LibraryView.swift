@@ -72,18 +72,36 @@ final class LibraryModel: ObservableObject {
         let item = items[index]
         if case .processing = item.status { return }
         update(id) { $0.status = .processing(0) }
-        do {
-            var options = base
-            options.trim = item.trimRange
-            let result = try await VideoProcessor.process(input: item.url, options: options) { value in
-                Task { @MainActor in self.update(id) { $0.status = .processing(value) } }
+        let job = Task { @MainActor () -> Void in
+            let work = BackgroundWork(title: "Mejorando vídeo del carrete") { [weak self] in
+                self?.current?.cancel()
             }
-            try await PhotoSaver.saveVideo(result)
-            update(id) { $0.status = .done; $0.resultURL = result }
-        } catch {
-            update(id) { $0.status = .failed(error.localizedDescription) }
+            do {
+                var options = base
+                options.trim = item.trimRange
+                let result = try await VideoProcessor.process(input: item.url, options: options) { value in
+                    Task { @MainActor in
+                        self.update(id) { $0.status = .processing(value) }
+                        work.update(value)
+                    }
+                }
+                try await PhotoSaver.saveVideo(result)
+                update(id) { $0.status = .done; $0.resultURL = result }
+                work.finish(success: true)
+            } catch is CancellationError {
+                update(id) { $0.status = .failed("Cancelado. Vuelve a intentarlo con la app abierta.") }
+                work.finish(success: false)
+            } catch {
+                update(id) { $0.status = .failed(error.localizedDescription) }
+                work.finish(success: false)
+            }
         }
+        current = job
+        await job.value
+        current = nil
     }
+
+    private var current: Task<Void, Never>?
 
     func processAll(options: ProcessOptions) async {
         isBusy = true

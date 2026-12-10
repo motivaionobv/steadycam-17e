@@ -51,6 +51,8 @@ enum VideoProcessor {
         }
         let (naturalSize, transform) = try await track.load(.naturalSize, .preferredTransform)
         let duration = try await asset.load(.duration)
+        // Vídeos HDR del carrete (la cámara del iPhone graba en HDR): se mantienen en HDR.
+        let isHDR = (try? await track.load(.mediaCharacteristics))?.contains(.containsHDRVideo) ?? false
         let p = params(options)
 
         let rotated = CGRect(origin: .zero, size: naturalSize).applying(transform)
@@ -115,9 +117,15 @@ enum VideoProcessor {
             }
             request.finish(with: img.cropped(to: ext), context: nil)
         }
-        composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
-        composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
-        composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        if isHDR {
+            composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_2020
+            composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_2100_HLG
+            composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_2020
+        } else {
+            composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+            composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+            composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        }
 
         let output = FileManager.default.temporaryDirectory
             .appendingPathComponent("SteadyCam-\(UUID().uuidString)")
@@ -157,8 +165,14 @@ enum VideoProcessor {
             .clampedToExtent()
             .applyingGaussianBlur(sigma: 3 * Double(max(1, extent.width / 1080)))
             .cropped(to: extent)
-        let sigma = 16 * Double(max(1, extent.width / 1080))
-        let blurred = img.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: extent)
+        // El fondo se desenfoca a 1/4 de resolución y se vuelve a ampliar: mismo aspecto, mucho más rápido.
+        let down: CGFloat = 0.25
+        let sigma = 16 * Double(max(1, extent.width / 1080)) * Double(down)
+        let blurred = img.clampedToExtent()
+            .transformed(by: CGAffineTransform(scaleX: down, y: down))
+            .applyingGaussianBlur(sigma: sigma)
+            .transformed(by: CGAffineTransform(scaleX: 1 / down, y: 1 / down))
+            .cropped(to: extent)
         let blend = CIFilter.blendWithMask()
         blend.inputImage = img
         blend.backgroundImage = blurred
@@ -167,8 +181,12 @@ enum VideoProcessor {
     }
 
     /// Separa a la persona del fondo, con suavizado entre fotogramas.
+    /// Para ir más rápido, analiza una copia pequeña y reutiliza la máscara en fotogramas alternos.
     final class PersonSegmenter {
         private let lock = NSLock()
+        private var counter = 0
+        private var lastMask: CIImage?
+        private let analysisWidth: CGFloat = 720
         private let handler = VNSequenceRequestHandler()
         private let request: VNGeneratePersonSegmentationRequest = {
             let r = VNGeneratePersonSegmentationRequest()
@@ -179,12 +197,20 @@ enum VideoProcessor {
 
         func mask(for image: CIImage) -> CIImage? {
             lock.lock(); defer { lock.unlock() }
+            counter += 1
+            if counter % 2 == 0, let lastMask { return lastMask }
+            let scale = min(1, analysisWidth / max(1, image.extent.width))
+            let small = image
+                .transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             do {
-                try handler.perform([request], on: image)
-                guard let buffer = request.results?.first?.pixelBuffer else { return nil }
-                return CIImage(cvPixelBuffer: buffer)
+                try handler.perform([request], on: small)
+                guard let buffer = request.results?.first?.pixelBuffer else { return lastMask }
+                let mask = CIImage(cvPixelBuffer: buffer)
+                lastMask = mask
+                return mask
             } catch {
-                return nil
+                return lastMask
             }
         }
     }

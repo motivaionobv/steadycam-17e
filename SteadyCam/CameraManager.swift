@@ -31,6 +31,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     private var pendingPost: ProcessOptions?
     private var pendingKeepOriginal = false
+    private var processingTask: Task<Void, Never>?
 
     private var timer: Timer?
     private var startDate: Date?
@@ -356,45 +357,70 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
             return
         }
         Task { @MainActor in
-            let post = self.pendingPost
-            let keep = self.pendingKeepOriginal
-            var originalSaved = false
-            do {
-                if let post {
-                    self.processingProgress = 0
-                    let result: URL
-                    do {
-                        result = try await VideoProcessor.process(input: outputFileURL, options: post) { value in
-                            Task { @MainActor in self.processingProgress = value }
-                        }
-                    } catch {
-                        // Si falla la mejora, se guarda al menos el original.
-                        self.processingProgress = nil
-                        try await PhotoSaver.saveVideo(outputFileURL)
-                        self.message = "No se pudo mejorar; se guardó el original"
-                        try? FileManager.default.removeItem(at: outputFileURL)
-                        return
-                    }
-                    self.processingProgress = nil
-                    if keep {
-                        try await PhotoSaver.saveVideo(outputFileURL)
-                        originalSaved = true
-                    }
-                    try await PhotoSaver.saveVideo(result)
-                    try? FileManager.default.removeItem(at: result)
-                } else {
-                    try await PhotoSaver.saveVideo(outputFileURL)
-                    originalSaved = true
-                }
-                self.message = "Vídeo guardado en Fotos"
-            } catch {
-                self.processingProgress = nil
-                if !originalSaved, !(error is PhotoSaver.Denied) {
-                    try? await PhotoSaver.saveVideo(outputFileURL)
-                }
-                self.message = error.localizedDescription
+            self.processingTask = Task { @MainActor in
+                await self.saveRecording(outputFileURL)
             }
+        }
+    }
+
+    @MainActor
+    private func saveRecording(_ outputFileURL: URL) async {
+        let post = pendingPost
+        let keep = pendingKeepOriginal
+        defer {
+            processingTask = nil
             try? FileManager.default.removeItem(at: outputFileURL)
+        }
+
+        guard let post else {
+            do {
+                try await PhotoSaver.saveVideo(outputFileURL)
+                message = "Vídeo guardado en Fotos"
+            } catch {
+                message = error.localizedDescription
+            }
+            return
+        }
+
+        processingProgress = 0
+        let work = BackgroundWork(title: "Mejorando vídeo") { [weak self] in
+            self?.processingTask?.cancel()
+        }
+        let result: URL
+        do {
+            result = try await VideoProcessor.process(input: outputFileURL, options: post) { value in
+                Task { @MainActor in
+                    self.processingProgress = value
+                    work.update(value)
+                }
+            }
+        } catch {
+            // Si falla o se cancela la mejora, se guarda al menos el original.
+            processingProgress = nil
+            do {
+                try await PhotoSaver.saveVideo(outputFileURL)
+                message = "No se pudo mejorar; se guardó el original"
+            } catch {
+                message = error.localizedDescription
+            }
+            work.finish(success: false)
+            return
+        }
+        processingProgress = nil
+        defer { try? FileManager.default.removeItem(at: result) }
+
+        do {
+            if keep { try await PhotoSaver.saveVideo(outputFileURL) }
+            try await PhotoSaver.saveVideo(result)
+            message = "Vídeo guardado en Fotos"
+            work.finish(success: true)
+        } catch {
+            // Que no se pierda la grabación: se intenta guardar el original.
+            if !keep, !(error is PhotoSaver.Denied) {
+                try? await PhotoSaver.saveVideo(outputFileURL)
+            }
+            message = error.localizedDescription
+            work.finish(success: false)
         }
     }
 }
