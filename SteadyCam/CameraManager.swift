@@ -16,6 +16,9 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isFront = false
     /// Pantalla partida en directo: mitad izquierda sin estabilizar, derecha estabilizada.
     @Published var splitActive = false
+    /// Aviso fijo mientras la cámara está interrumpida o ha fallado.
+    @Published var cameraNotice: String?
+    @Published var microphoneDenied = false
 
     private let sessionQueue = DispatchQueue(label: "steadycam.session")
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -40,12 +43,85 @@ final class CameraManager: NSObject, ObservableObject {
 
     private var timer: Timer?
     private var startDate: Date?
+    private var observers: [NSObjectProtocol] = []
+    /// Reinicios seguidos tras un fallo (solo en sessionQueue), para no insistir sin fin.
+    private var restartAttempts = 0
 
     override init() {
         super.init()
         session.automaticallyConfiguresApplicationAudioSession = false
         // Si no, la sesión puede volver a poner P3/HDR y anular el sRGB elegido.
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
+        observeSession()
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    // MARK: - Interrupciones y fallos
+
+    private func observeSession() {
+        let center = NotificationCenter.default
+        func on(_ name: Notification.Name, _ object: Any?, _ action: @escaping (Notification) -> Void) {
+            observers.append(center.addObserver(forName: name, object: object, queue: .main, using: action))
+        }
+        on(AVCaptureSession.wasInterruptedNotification, session) { [weak self] note in
+            let raw = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+            self?.cameraNotice = Self.interruptionText(raw.flatMap { AVCaptureSession.InterruptionReason(rawValue: $0) })
+        }
+        on(AVCaptureSession.interruptionEndedNotification, session) { [weak self] _ in
+            self?.cameraNotice = nil
+            self?.restartIfNeeded(afterError: false)
+        }
+        on(AVCaptureSession.runtimeErrorNotification, session) { [weak self] _ in
+            self?.cameraNotice = "La cámara se ha parado. Reiniciando…"
+            self?.restartIfNeeded(afterError: true)
+        }
+        on(UIApplication.didBecomeActiveNotification, nil) { [weak self] _ in
+            self?.restartIfNeeded(afterError: false)
+        }
+        // Al conectar o quitar un micrófono se vuelve a elegir la entrada de audio.
+        on(AVAudioSession.routeChangeNotification, nil) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+                  reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
+            self.sessionQueue.async {
+                guard !self.movieOutput.isRecording, self.audioInput != nil, let config = self.config else { return }
+                self.selectMicrophone(config)
+            }
+        }
+    }
+
+    private static func interruptionText(_ reason: AVCaptureSession.InterruptionReason?) -> String? {
+        switch reason {
+        case .videoDeviceNotAvailableInBackground: return nil   // solo es que la app no está en pantalla
+        case .audioDeviceInUseByAnotherClient: return "Cámara en pausa: otra app o una llamada usa el micrófono"
+        case .videoDeviceInUseByAnotherClient: return "Cámara en pausa: otra app la está usando"
+        case .videoDeviceNotAvailableDueToSystemPressure: return "Cámara en pausa: el iPhone está demasiado caliente"
+        default: return "Cámara en pausa"
+        }
+    }
+
+    private func restartIfNeeded(afterError: Bool) {
+        sessionQueue.async {
+            guard self.config != nil else { return }   // aún sin configurar
+            if afterError { self.restartAttempts += 1 } else { self.restartAttempts = 0 }
+            guard !self.session.isRunning else {
+                if afterError { DispatchQueue.main.async { self.cameraNotice = nil } }
+                return
+            }
+            if self.restartAttempts <= 3 { self.session.startRunning() }
+            let running = self.session.isRunning
+            DispatchQueue.main.async {
+                if running {
+                    self.cameraNotice = nil
+                } else if afterError {
+                    self.cameraNotice = "La cámara no responde. Cierra la app y vuelve a abrirla"
+                }
+            }
+        }
     }
 
     // MARK: - Arranque y configuración
@@ -54,6 +130,9 @@ final class CameraManager: NSObject, ObservableObject {
         guard !started else { return }
         started = true
         latestConfig = config
+        TempFiles.clearAll()
+        let pending = RecordingStore.pending()
+        if !pending.isEmpty { Task { @MainActor in await self.recover(pending) } }
         Task {
             let camOK = await AVCaptureDevice.requestAccess(for: .video)
             let micOK = await AVCaptureDevice.requestAccess(for: .audio)
@@ -61,7 +140,10 @@ final class CameraManager: NSObject, ObservableObject {
                 await MainActor.run { self.permissionDenied = true }
                 return
             }
-            let current = await MainActor.run { self.latestConfig ?? config }
+            let current = await MainActor.run {
+                self.microphoneDenied = !micOK
+                return self.latestConfig ?? config
+            }
             sessionQueue.async {
                 self.configure(current, audioAllowed: micOK)
                 if !self.session.isRunning { self.session.startRunning() }
@@ -197,7 +279,11 @@ final class CameraManager: NSObject, ObservableObject {
     private func applyStabilization(_ c: CaptureConfig) {
         guard let conn = movieOutput.connection(with: .video),
               conn.isVideoStabilizationSupported,
-              let format = videoInput?.device.activeFormat else { return }
+              let format = videoInput?.device.activeFormat else {
+            // Sin estabilización de Apple (cámara frontal): solo queda la de software al guardar.
+            DispatchQueue.main.async { self.appliedStabilization = c.front ? "Software" : "" }
+            return
+        }
         let wanted: [AVCaptureVideoStabilizationMode] = c.strength == .extreme
             ? [.cinematicExtendedEnhanced, .cinematicExtended, .cinematic, .standard]
             : [.cinematic, .standard]
@@ -223,18 +309,32 @@ final class CameraManager: NSObject, ObservableObject {
             try s.setCategory(.playAndRecord, mode: .videoRecording,
                               options: [.allowBluetoothHFP, .mixWithOthers, .defaultToSpeaker])
             try s.setActive(true)
+        } catch {
+            print("Audio: \(error)")
+        }
+        selectMicrophone(c)
+    }
+
+    /// Micrófono externo si hay uno conectado; si no, el del iPhone en estéreo o mono.
+    private func selectMicrophone(_ c: CaptureConfig) {
+        let s = AVAudioSession.sharedInstance()
+        do {
             let externalTypes: [AVAudioSession.Port] = [.usbAudio, .bluetoothHFP, .headsetMic, .lineIn]
             if c.externalMic,
                let ext = s.availableInputs?.first(where: { externalTypes.contains($0.portType) }) {
-                try s.setPreferredInput(ext)
+                if s.preferredInput?.uid != ext.uid { try s.setPreferredInput(ext) }
                 return
             }
             guard let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
-            try s.setPreferredInput(builtIn)
-            if c.stereo,
-               let source = builtIn.dataSources?.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }) {
-                try source.setPreferredPolarPattern(.stereo)
-                try builtIn.setPreferredDataSource(source)
+            if s.preferredInput?.uid != builtIn.uid { try s.setPreferredInput(builtIn) }
+            guard let source = builtIn.dataSources?.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }) else { return }
+            if c.stereo {
+                if source.preferredPolarPattern != .stereo { try source.setPreferredPolarPattern(.stereo) }
+                if builtIn.preferredDataSource?.dataSourceID != source.dataSourceID { try builtIn.setPreferredDataSource(source) }
+            } else if source.preferredPolarPattern == .stereo {
+                // Al quitar el estéreo hay que deshacerlo, o seguiría grabando en estéreo.
+                try source.setPreferredPolarPattern(nil)
+                try builtIn.setPreferredDataSource(nil)
             }
         } catch {
             print("Audio: \(error)")
@@ -364,11 +464,10 @@ final class CameraManager: NSObject, ObservableObject {
             if let conn = self.movieOutput.connection(with: .video), conn.isVideoRotationAngleSupported(angle) {
                 conn.videoRotationAngle = angle
             }
+            // Por si se conectó un micrófono sin que iOS avisara.
+            if self.audioInput != nil, let config = self.config { self.selectMicrophone(config) }
             self.setStereoOrientation(for: angle)
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString)
-                .appendingPathExtension("mov")
-            self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            self.movieOutput.startRecording(to: RecordingStore.newURL(), recordingDelegate: self)
         }
     }
 
@@ -400,42 +499,72 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
 
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
                     from connections: [AVCaptureConnection], error: Error?) {
-        DispatchQueue.main.async {
+        var finished = true
+        if let error = error as NSError? {
+            finished = (error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
+        }
+        Task { @MainActor in
             self.isStartingRecording = false
             self.isRecording = false
             self.stopTimer()
-        }
-        var ok = true
-        if let error = error as NSError? {
-            ok = (error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
-        }
-        guard ok else {
-            DispatchQueue.main.async { self.message = "La grabación falló" }
-            try? FileManager.default.removeItem(at: outputFileURL)
-            return
-        }
-        Task { @MainActor in
+            let post = self.pendingPost
+            let keep = self.pendingKeepOriginal
+            var usable = finished
+            if !usable { usable = await Self.isPlayable(outputFileURL) }
+            guard usable else {
+                self.message = "La grabación falló"
+                try? FileManager.default.removeItem(at: outputFileURL)
+                return
+            }
             self.processingTask = Task { @MainActor in
-                await self.saveRecording(outputFileURL)
+                await self.saveRecording(outputFileURL, post: post, keep: keep)
             }
         }
     }
 
+    private static func isPlayable(_ url: URL) async -> Bool {
+        (try? await AVURLAsset(url: url).load(.isPlayable)) ?? false
+    }
+
+    /// Guarda en Fotos las grabaciones que quedaron pendientes (la app se cerró o faltaba el permiso).
     @MainActor
-    private func saveRecording(_ outputFileURL: URL) async {
-        let post = pendingPost
-        let keep = pendingKeepOriginal
+    private func recover(_ urls: [URL]) async {
+        var saved = 0
+        for url in urls {
+            guard await Self.isPlayable(url) else {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            do {
+                try await PhotoSaver.saveVideo(url)
+                try? FileManager.default.removeItem(at: url)
+                saved += 1
+            } catch {
+                message = error.localizedDescription
+                return
+            }
+        }
+        if saved > 0 {
+            message = saved == 1 ? "Se recuperó una grabación pendiente" : "Se recuperaron \(saved) grabaciones pendientes"
+        }
+    }
+
+    /// La grabación solo se borra cuando ya hay una copia en Fotos. Si no, se recupera al volver a abrir la app.
+    @MainActor
+    private func saveRecording(_ outputFileURL: URL, post: ProcessOptions?, keep: Bool) async {
+        var isSafe = false
         defer {
             processingTask = nil
-            try? FileManager.default.removeItem(at: outputFileURL)
+            if isSafe { try? FileManager.default.removeItem(at: outputFileURL) }
         }
 
         guard let post else {
             do {
                 try await PhotoSaver.saveVideo(outputFileURL)
+                isSafe = true
                 message = "Vídeo guardado en Fotos"
             } catch {
-                message = error.localizedDescription
+                message = Self.keptMessage(error)
             }
             return
         }
@@ -448,6 +577,8 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         do {
             result = try await VideoProcessor.process(input: outputFileURL, options: post) { value in
                 Task { @MainActor in
+                    // Un aviso que llega tarde no debe volver a mostrar la pantalla de progreso.
+                    guard self.processingProgress != nil else { return }
                     self.processingProgress = value
                     work.update(value)
                 }
@@ -457,9 +588,10 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
             processingProgress = nil
             do {
                 try await PhotoSaver.saveVideo(outputFileURL)
+                isSafe = true
                 message = "No se pudo mejorar; se guardó el original"
             } catch {
-                message = error.localizedDescription
+                message = Self.keptMessage(error)
             }
             work.finish(success: false)
             return
@@ -468,18 +600,26 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         defer { try? FileManager.default.removeItem(at: result) }
 
         do {
-            if keep { try await PhotoSaver.saveVideo(outputFileURL) }
+            if keep {
+                try await PhotoSaver.saveVideo(outputFileURL)
+                isSafe = true
+            }
             try await PhotoSaver.saveVideo(result)
+            isSafe = true
             message = "Vídeo guardado en Fotos"
             work.finish(success: true)
         } catch {
             // Que no se pierda la grabación: se intenta guardar el original.
-            if !keep, !(error is PhotoSaver.Denied) {
-                try? await PhotoSaver.saveVideo(outputFileURL)
+            if !isSafe, !(error is PhotoSaver.Denied) {
+                isSafe = (try? await PhotoSaver.saveVideo(outputFileURL)) != nil
             }
-            message = error.localizedDescription
+            message = isSafe ? "No se pudo guardar la mejora; tienes el original en Fotos" : Self.keptMessage(error)
             work.finish(success: false)
         }
+    }
+
+    private static func keptMessage(_ error: Error) -> String {
+        "\(error.localizedDescription). El vídeo sigue a salvo: se guardará cuando cierres la app y la vuelvas a abrir."
     }
 }
 

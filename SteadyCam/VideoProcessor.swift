@@ -23,17 +23,19 @@ enum VideoProcessor {
     }
 
     private struct Params {
-        let radius: Int        // fotogramas a cada lado para suavizar
+        let seconds: Double    // tiempo a cada lado para suavizar (igual a 30 que a 60 fps)
         let zoom: CGFloat      // ampliación para tener margen de recorte
         let maxAngle: CGFloat  // giro máximo que se corrige (radianes)
     }
 
     private static func params(_ o: ProcessOptions) -> Params {
-        if o.followFace { return Params(radius: 6, zoom: 1.30, maxAngle: 0.05) }
-        return o.strength == .normal
-            ? Params(radius: 15, zoom: 1.12, maxAngle: 0.035)
-            : Params(radius: 45, zoom: 1.28, maxAngle: 0.07)
+        o.strength == .normal
+            ? Params(seconds: 0.5, zoom: 1.12, maxAngle: 0.035)
+            : Params(seconds: 1.5, zoom: 1.28, maxAngle: 0.07)
     }
+
+    /// Siguiendo la cara hace falta más margen para poder centrarla.
+    private static let faceParams = Params(seconds: 0.5, zoom: 1.30, maxAngle: 0.05)
 
     /// Corrección de un fotograma: desplazamiento en píxeles y giro en radianes.
     struct Correction {
@@ -53,7 +55,6 @@ enum VideoProcessor {
         let duration = try await asset.load(.duration)
         // Vídeos HDR del carrete (la cámara del iPhone graba en HDR): se mantienen en HDR.
         let isHDR = (try? await track.load(.mediaCharacteristics))?.contains(.containsHDRVideo) ?? false
-        let p = params(options)
 
         let rotated = CGRect(origin: .zero, size: naturalSize).applying(transform)
         let size = CGSize(width: abs(rotated.width), height: abs(rotated.height))
@@ -71,12 +72,15 @@ enum VideoProcessor {
                                        start: (options.trim?.start ?? .zero).seconds) { progress($0 * analysisShare) }
             if analysis.times.count > 1 {
                 times = analysis.times
-                if options.followFace, let faces = analysis.faces {
-                    corrections = followFace(faces: faces, size: size, params: p)
+                if options.followFace, let faces = analysis.faces, faces.contains(where: { $0 != nil }) {
+                    corrections = followFace(analysis, faces: faces, size: size)
+                    zoom = faceParams.zoom
                 } else {
+                    // Sin ninguna cara en el vídeo, se estabiliza de forma normal.
+                    let p = params(options)
                     corrections = smooth(analysis, params: p, size: size)
+                    zoom = p.zoom
                 }
-                zoom = p.zoom
             }
         }
 
@@ -149,6 +153,8 @@ enum VideoProcessor {
         do {
             try await exporter.export(to: output, as: .mov)
         } catch {
+            try? FileManager.default.removeItem(at: output)
+            if Task.isCancelled { throw CancellationError() }
             throw Failure(errorDescription: "La exportación falló: \(error.localizedDescription)")
         }
         progress(1)
@@ -186,6 +192,8 @@ enum VideoProcessor {
         private let lock = NSLock()
         private var counter = 0
         private var lastMask: CIImage?
+        /// 1 = hay una persona; 0 = nadie. Cambia poco a poco para que el desenfoque no aparezca de golpe.
+        private var presence: CGFloat?
         private let analysisWidth: CGFloat = 720
         private let handler = VNSequenceRequestHandler()
         private let request: VNGeneratePersonSegmentationRequest = {
@@ -195,10 +203,11 @@ enum VideoProcessor {
             return r
         }()
 
+        /// Máscara de la persona, o nil si no hay nadie (entonces no se desenfoca nada).
         func mask(for image: CIImage) -> CIImage? {
             lock.lock(); defer { lock.unlock() }
             counter += 1
-            if counter % 2 == 0, let lastMask { return lastMask }
+            if counter % 2 == 0, presence != nil { return lastMask }
             let scale = min(1, analysisWidth / max(1, image.extent.width))
             let small = image
                 .transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
@@ -206,12 +215,47 @@ enum VideoProcessor {
             do {
                 try handler.perform([request], on: small)
                 guard let buffer = request.results?.first?.pixelBuffer else { return lastMask }
-                let mask = CIImage(cvPixelBuffer: buffer)
+                let target: CGFloat = Self.coverage(buffer) > 0.005 ? 1 : 0
+                let current = presence.map { $0 + max(-0.15, min(0.15, target - $0)) } ?? target
+                presence = current
+                guard current > 0.001 else {
+                    lastMask = nil
+                    return nil
+                }
+                var mask = CIImage(cvPixelBuffer: buffer)
+                if current < 0.999 {
+                    // Sube la máscara hacia el blanco: cuanto menos "presencia", menos desenfoque.
+                    let lift = 1 - current
+                    mask = mask.applyingFilter("CIColorMatrix", parameters: [
+                        "inputBiasVector": CIVector(x: lift, y: lift, z: lift, w: 0)
+                    ]).applyingFilter("CIColorClamp")
+                }
                 lastMask = mask
                 return mask
             } catch {
                 return lastMask
             }
+        }
+
+        /// Parte de la imagen (0…1) que ocupa la persona.
+        private static func coverage(_ buffer: CVPixelBuffer) -> Double {
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            var hits = 0, total = 0
+            var y = 0
+            while y < h {
+                var x = 0
+                while x < w {
+                    if base[y * stride + x] > 127 { hits += 1 }
+                    total += 1
+                    x += 4
+                }
+                y += 4
+            }
+            return total > 0 ? Double(hits) / Double(total) : 0
         }
     }
 
@@ -224,7 +268,8 @@ enum VideoProcessor {
         var faces: [CGPoint?]?        // centro de la cara en cada fotograma
     }
 
-    private static let thumbWidth = 160
+    /// Cuánto se reduce la miniatura fina para la primera búsqueda, rápida y aproximada.
+    private static let coarseFactor = 4
 
     private static func analyze(asset: AVAsset, track: AVAssetTrack, transform: CGAffineTransform,
                                 size: CGSize, options: ProcessOptions, total: Double, start: Double,
@@ -240,12 +285,15 @@ enum VideoProcessor {
         guard reader.startReading() else { throw Failure(errorDescription: "No se puede leer el vídeo") }
 
         let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
-        let w = thumbWidth
-        let h = max(48, Int((CGFloat(w) * size.height / size.width).rounded()))
+        let f = coarseFactor
+        let w = size.width >= size.height ? 640 : 480
+        let h = max(192, Int((CGFloat(w) * size.height / size.width).rounded()) / f * f)
+        let cw = w / f, ch = h / f
         let rowSign: CGFloat = bitmapIsTopDown(ctx) ? -1 : 1
         let pxX = size.width / CGFloat(w)
         let pxY = size.height / CGFloat(h)
-        let regionWidth = w / 3
+        let coarseRegion = cw / 3
+        let regionWidth = coarseRegion * f
         // Distancia entre los centros de las regiones izquierda y derecha, en píxeles reales.
         let leftCenter = CGFloat(regionWidth) / 2
         let rightCenter = CGFloat(w) - CGFloat(regionWidth) / 2
@@ -257,6 +305,7 @@ enum VideoProcessor {
         var a = Analysis()
         if options.followFace { a.faces = [] }
         var prev: [UInt8]?
+        var prevCoarse: [UInt8] = []
         var cum = CGPoint.zero
         var cumAngle: CGFloat = 0
         var buffer = [UInt8](repeating: 0, count: w * h)
@@ -291,30 +340,32 @@ enum VideoProcessor {
                         }
                     }
                     a.faces?.append(lastFace)
-                } else {
-                    let thumb = img.transformed(by: CGAffineTransform(scaleX: CGFloat(w) / size.width,
-                                                                       y: CGFloat(h) / size.height))
-                    buffer.withUnsafeMutableBytes { raw in
-                        ctx.render(thumb, toBitmap: raw.baseAddress!, rowBytes: w,
-                                   bounds: CGRect(x: 0, y: 0, width: w, height: h),
-                                   format: .L8, colorSpace: nil)
-                    }
-                    if let prev {
-                        let left = blockMatch(prev, buffer, w: w, h: h, x0: 0, x1: regionWidth)
-                        let right = blockMatch(prev, buffer, w: w, h: h, x0: w - regionWidth, x1: w)
-                        let dx = CGFloat(left.0 + right.0) / 2 * pxX
-                        let dy = CGFloat(left.1 + right.1) / 2 * pxY * rowSign
-                        let yLeft = CGFloat(left.1) * pxY * rowSign
-                        let yRight = CGFloat(right.1) * pxY * rowSign
-                        let dAngle = max(-0.05, min(0.05, atan2(yRight - yLeft, lever)))
-                        cum.x += dx
-                        cum.y += dy
-                        cumAngle += dAngle
-                    }
-                    prev = buffer
-                    a.path.append(cum)
-                    a.angles.append(cumAngle)
                 }
+
+                let thumb = img.transformed(by: CGAffineTransform(scaleX: CGFloat(w) / size.width,
+                                                                  y: CGFloat(h) / size.height),
+                                            highQualityDownsample: true)
+                buffer.withUnsafeMutableBytes { raw in
+                    ctx.render(thumb, toBitmap: raw.baseAddress!, rowBytes: w,
+                               bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                               format: .L8, colorSpace: nil)
+                }
+                let coarse = shrink(buffer, w: w, h: h)
+                if let prev {
+                    let l0 = blockMatch(prevCoarse, coarse, w: cw, h: ch, x0: 0, x1: coarseRegion)
+                    let r0 = blockMatch(prevCoarse, coarse, w: cw, h: ch, x0: cw - coarseRegion, x1: cw)
+                    let left = refine(prev, buffer, w: w, h: h, x0: 0, x1: regionWidth, guess: l0)
+                    let right = refine(prev, buffer, w: w, h: h, x0: w - regionWidth, x1: w, guess: r0)
+                    let yLeft = left.y * pxY * rowSign
+                    let yRight = right.y * pxY * rowSign
+                    cum.x += (left.x + right.x) / 2 * pxX
+                    cum.y += (yLeft + yRight) / 2
+                    cumAngle += max(-0.05, min(0.05, atan2(yRight - yLeft, lever)))
+                }
+                prev = buffer
+                prevCoarse = coarse
+                a.path.append(cum)
+                a.angles.append(cumAngle)
 
                 a.times.append(t)
                 frame += 1
@@ -365,7 +416,7 @@ enum VideoProcessor {
                                 cost += d < 0 ? -d : d
                                 x += 2
                             }
-                            if cost >= bestCost { break }
+                            if cost > bestCost { break }
                             y += 2
                         }
                         if cost < bestCost || (cost == bestCost && abs(dx) + abs(dy) < abs(best.0) + abs(best.1)) {
@@ -379,7 +430,113 @@ enum VideoProcessor {
         return best
     }
 
+    /// Reduce la miniatura `coarseFactor` veces haciendo la media de cada bloque.
+    private static func shrink(_ a: [UInt8], w: Int, h: Int) -> [UInt8] {
+        let f = coarseFactor
+        let cw = w / f, ch = h / f
+        var out = [UInt8](repeating: 0, count: cw * ch)
+        a.withUnsafeBufferPointer { pa in
+            for y in 0..<ch {
+                for x in 0..<cw {
+                    var sum = 0
+                    for j in 0..<f {
+                        let row = (y * f + j) * w + x * f
+                        for i in 0..<f { sum += Int(pa[row + i]) }
+                    }
+                    out[y * cw + x] = UInt8(sum / (f * f))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Afina el desplazamiento de `blockMatch` sobre la miniatura fina, hasta fracciones de píxel.
+    /// Sin esta precisión, en 4K el temblor suave no se ve y la corrección va a saltos.
+    private static func refine(_ a: [UInt8], _ b: [UInt8], w: Int, h: Int, x0: Int, x1: Int,
+                               guess: (Int, Int)) -> CGPoint {
+        let gx = guess.0 * coarseFactor, gy = guess.1 * coarseFactor
+        let reach = 5
+        let mx = abs(gx) + reach + 2, my = abs(gy) + reach + 2
+        let xs = max(x0, mx), xe = min(x1, w - mx)
+        let ys = my, ye = h - my
+        guard xe - xs > 16, ye - ys > 16 else { return CGPoint(x: gx, y: gy) }
+
+        return a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in
+                // 1) Mejor píxel entero alrededor de la estimación.
+                var best = (gx, gy)
+                var bestCost = Int.max
+                for dy in (gy - reach)...(gy + reach) {
+                    for dx in (gx - reach)...(gx + reach) {
+                        var cost = 0
+                        var y = ys
+                        while y < ye {
+                            let rowA = y * w
+                            let rowB = (y + dy) * w + dx
+                            var x = xs
+                            while x < xe {
+                                let d = Int(pa[rowA + x]) - Int(pb[rowB + x])
+                                cost += d < 0 ? -d : d
+                                x += 4
+                            }
+                            if cost >= bestCost { break }
+                            y += 4
+                        }
+                        if cost < bestCost {
+                            bestCost = cost
+                            best = (dx, dy)
+                        }
+                    }
+                }
+
+                // 2) Fracción de píxel por mínimos cuadrados (Lucas-Kanade).
+                let (dx, dy) = best
+                var xx = 0.0, yy = 0.0, xy = 0.0, xd = 0.0, yd = 0.0
+                var count = 0
+                var y = ys
+                while y < ye {
+                    let rowA = y * w
+                    let rowB = (y + dy) * w + dx
+                    var x = xs
+                    while x < xe {
+                        let i = rowA + x, j = rowB + x
+                        let d = Int(pa[i]) - Int(pb[j])
+                        // Diferencias muy grandes: algo se mueve dentro de la escena, no la cámara.
+                        if abs(d) <= 40 {
+                            let sumX = Int(pa[i + 1]) - Int(pa[i - 1]) + Int(pb[j + 1]) - Int(pb[j - 1])
+                            let sumY = Int(pa[i + w]) - Int(pa[i - w]) + Int(pb[j + w]) - Int(pb[j - w])
+                            let ix = Double(sumX) / 4, iy = Double(sumY) / 4
+                            xx += ix * ix
+                            yy += iy * iy
+                            xy += ix * iy
+                            xd += ix * Double(d)
+                            yd += iy * Double(d)
+                            count += 1
+                        }
+                        x += 2
+                    }
+                    y += 2
+                }
+                let trace = xx + yy
+                let det = xx * yy - xy * xy
+                // Zona lisa, sin detalle suficiente: se queda con el píxel entero.
+                guard count > 0, trace >= Double(count) * 0.5, det > 0.001 * trace * trace else {
+                    return CGPoint(x: dx, y: dy)
+                }
+                let ux = (yy * xd - xy * yd) / det
+                let uy = (xx * yd - xy * xd) / det
+                return CGPoint(x: Double(dx) + max(-1, min(1, ux)), y: Double(dy) + max(-1, min(1, uy)))
+            }
+        }
+    }
+
     // MARK: - Suavizado
+
+    /// Pasa un tiempo a número de fotogramas según los fps reales del vídeo.
+    private static func frames(_ seconds: Double, times: [Double]) -> Int {
+        guard times.count > 1, let first = times.first, let last = times.last, last > first else { return 1 }
+        return max(1, Int((seconds * Double(times.count - 1) / (last - first)).rounded()))
+    }
 
     private static func movingAverage(_ v: [CGFloat], radius: Int) -> [CGFloat] {
         let n = v.count
@@ -393,9 +550,10 @@ enum VideoProcessor {
 
     private static func smooth(_ a: Analysis, params p: Params, size: CGSize) -> [Correction] {
         let xs = a.path.map(\.x), ys = a.path.map(\.y)
-        let sx = movingAverage(xs, radius: p.radius)
-        let sy = movingAverage(ys, radius: p.radius)
-        let sa = movingAverage(a.angles, radius: p.radius)
+        let radius = frames(p.seconds, times: a.times)
+        let sx = movingAverage(xs, radius: radius)
+        let sy = movingAverage(ys, radius: radius)
+        let sa = movingAverage(a.angles, radius: radius)
         let maxX = size.width * (1 - 1 / p.zoom) / 2 * 0.85
         let maxY = size.height * (1 - 1 / p.zoom) / 2 * 0.85
         return (0..<a.path.count).map { i in
@@ -405,24 +563,38 @@ enum VideoProcessor {
         }
     }
 
-    /// Selfie: lleva la cara (suavizada) al centro del encuadre.
-    private static func followFace(faces: [CGPoint?], size: CGSize, params p: Params) -> [Correction] {
+    /// Selfie: quita el temblor de la cámara y lleva la cara, poco a poco, al centro del encuadre.
+    private static func followFace(_ a: Analysis, faces: [CGPoint?], size: CGSize) -> [Correction] {
+        let p = faceParams
         let n = faces.count
         guard let first = faces.compactMap({ $0 }).first else { return [Correction](repeating: Correction(), count: n) }
-        var filled = [CGPoint](repeating: first, count: n)
+        let radius = frames(p.seconds, times: a.times)
+        let xs = a.path.map(\.x), ys = a.path.map(\.y)
+        let sx = movingAverage(xs, radius: radius)
+        let sy = movingAverage(ys, radius: radius)
+        let sa = movingAverage(a.angles, radius: radius)
+
+        // Dónde queda la cara una vez quitado el temblor.
+        var steady = [CGPoint](repeating: first, count: n)
         var last = first
         for i in 0..<n {
             if let f = faces[i] { last = f }
-            filled[i] = last
+            steady[i] = CGPoint(x: last.x + sx[i] - xs[i], y: last.y + sy[i] - ys[i])
         }
-        let sx = movingAverage(filled.map(\.x), radius: p.radius)
-        let sy = movingAverage(filled.map(\.y), radius: p.radius)
-        let maxX = size.width * (1 - 1 / p.zoom) / 2
-        let maxY = size.height * (1 - 1 / p.zoom) / 2
+        let faceX = movingAverage(steady.map(\.x), radius: radius)
+        let faceY = movingAverage(steady.map(\.y), radius: radius)
+
+        let maxX = size.width * (1 - 1 / p.zoom) / 2 * 0.85
+        let maxY = size.height * (1 - 1 / p.zoom) / 2 * 0.85
         // La cara se coloca un poco por encima del centro, como en un retrato.
         let target = CGPoint(x: size.width / 2, y: size.height * 0.56)
         return (0..<n).map { i in
-            Correction(x: clamp(target.x - sx[i], maxX), y: clamp(target.y - sy[i], maxY), angle: 0)
+            // El centrado deja sitio para que la corrección del temblor no llegue al borde.
+            let centerX = clamp(target.x - faceX[i], maxX * 0.75)
+            let centerY = clamp(target.y - faceY[i], maxY * 0.75)
+            return Correction(x: clamp(centerX + sx[i] - xs[i], maxX),
+                              y: clamp(centerY + sy[i] - ys[i], maxY),
+                              angle: clamp(sa[i] - a.angles[i], p.maxAngle))
         }
     }
 

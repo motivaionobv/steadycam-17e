@@ -48,12 +48,15 @@ final class LibraryModel: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var isLoading = false
     @Published var isBusy = false
+    /// Copias y resultados temporales: se borran al cerrar esta pantalla.
+    private let files = FileBag()
 
     func load(_ picks: [PhotosPickerItem]) async {
         isLoading = true
         defer { isLoading = false }
         for pick in picks {
             guard let movie = try? await pick.loadTransferable(type: PickedMovie.self) else { continue }
+            files.add(movie.url)
             let asset = AVURLAsset(url: movie.url)
             let duration = (try? await asset.load(.duration).seconds) ?? 0
             let generator = AVAssetImageGenerator(asset: asset)
@@ -67,7 +70,15 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    func process(_ id: UUID, options base: ProcessOptions) async {
+    /// Mejora un solo vídeo. Solo se procesa uno a la vez.
+    func process(_ id: UUID, options: ProcessOptions) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
+        await run(id, options: options)
+    }
+
+    private func run(_ id: UUID, options base: ProcessOptions) async {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         let item = items[index]
         if case .processing = item.status { return }
@@ -81,10 +92,12 @@ final class LibraryModel: ObservableObject {
                 options.trim = item.trimRange
                 let result = try await VideoProcessor.process(input: item.url, options: options) { value in
                     Task { @MainActor in
-                        self.update(id) { $0.status = .processing(value) }
+                        // Un aviso que llega tarde no debe pisar el estado final.
+                        self.update(id) { if case .processing = $0.status { $0.status = .processing(value) } }
                         work.update(value)
                     }
                 }
+                self.files.add(result)
                 try await PhotoSaver.saveVideo(result)
                 update(id) { $0.status = .done; $0.resultURL = result }
                 work.finish(success: true)
@@ -104,14 +117,20 @@ final class LibraryModel: ObservableObject {
     private var current: Task<Void, Never>?
 
     func processAll(options: ProcessOptions) async {
+        guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
         for item in items where item.status != .done {
-            await process(item.id, options: options)
+            await run(item.id, options: options)
         }
     }
 
     func remove(at offsets: IndexSet) {
+        guard !isBusy else { return }
+        for index in offsets {
+            files.remove(items[index].url)
+            if let result = items[index].resultURL { files.remove(result) }
+        }
         items.remove(atOffsets: offsets)
     }
 
@@ -168,6 +187,7 @@ struct LibraryView: View {
                             } label: {
                                 ItemRow(item: item)
                             }
+                            .deleteDisabled(model.isBusy)
                         }
                         .onDelete { model.remove(at: $0) }
                     } header: {

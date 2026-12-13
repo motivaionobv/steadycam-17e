@@ -23,6 +23,7 @@ App de iPhone que compensa los fallos de vídeo del **iPhone 17e** frente al iPh
 - **Desenfoque de fondo:** separa a la persona del fondo fotograma a fotograma y difumina el resto, como el modo Cine.
 - **Selfie estabilizado:** la cámara frontal del 17e no estabiliza, así que SteadyCam lo hace por software y, si quieres, mantiene tu cara centrada, parecido a Center Stage.
 - **Estabilización por software de los vídeos del carrete:** corrige el desplazamiento y también el giro.
+- **Grabaciones a salvo:** si la app se cierra o falta el permiso de Fotos, el vídeo se recupera al volver a abrirla.
 - **General:** pantalla de bienvenida, vibración al pulsar y pantalla siempre encendida.
 
 ## Cómo se compila (gratis, sin Mac)

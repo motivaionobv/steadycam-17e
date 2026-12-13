@@ -31,15 +31,29 @@ struct RootView: View {
                 .padding(.trailing, 16)
                 .padding(.top, 14)
                 Spacer()
+                if let notice = camera.cameraNotice {
+                    NoticeView(text: notice, icon: "exclamationmark.triangle.fill")
+                } else if camera.microphoneDenied && !camera.permissionDenied {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    } label: {
+                        NoticeView(text: "Sin micrófono: grabarás sin sonido. Toca para activarlo", icon: "mic.slash.fill")
+                    }
+                    .disabled(camera.isRecording)
+                }
                 if let message = camera.message {
                     Text(message)
                         .font(.footnote.weight(.semibold))
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .multilineTextAlignment(.center)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                        .padding(.horizontal, 24)
                         .padding(.bottom, 12)
                         .transition(.opacity)
                         .task(id: message) {
-                            try? await Task.sleep(nanoseconds: 2_500_000_000)
+                            // Los avisos largos se quedan más tiempo en pantalla.
+                            try? await Task.sleep(nanoseconds: message.count > 60 ? 7_000_000_000 : 2_500_000_000)
+                            guard !Task.isCancelled else { return }
                             withAnimation { camera.message = nil }
                         }
                 }
@@ -177,7 +191,7 @@ struct RootView: View {
                     Haptics.tap(settings.haptics, style: .light)
                     showLibrary = true
                 }
-                .disabled(camera.isRecording)
+                .disabled(camera.isRecording || camera.processingProgress != nil)
 
                 Spacer()
 
@@ -231,6 +245,23 @@ struct SplitOverlay: View {
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(.black.opacity(0.45), in: Capsule())
             .uprightRotation(rotation)
+    }
+}
+
+/// Aviso fijo sobre los botones (cámara en pausa, sin micrófono…).
+struct NoticeView: View {
+    let text: String
+    let icon: String
+
+    var body: some View {
+        Label(text, systemImage: icon)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 18))
+            .padding(.horizontal, 24)
+            .padding(.bottom, 12)
     }
 }
 
