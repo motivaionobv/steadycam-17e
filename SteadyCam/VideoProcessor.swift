@@ -13,7 +13,10 @@ struct ProcessOptions {
     var blurBackground = false           // modo cine: desenfoca el fondo detrás de la persona
     var trim: CMTimeRange?
 
-    var needsAnalysis: Bool { stabilize || followFace }
+    /// Mueve el encuadre (y por tanto recorta un poco).
+    var movesFrame: Bool { stabilize || followFace }
+    /// El modo noche también necesita el movimiento, para alinear los fotogramas que combina.
+    var needsAnalysis: Bool { movesFrame || denoise }
 }
 
 /// Procesa vídeos: estabiliza, sigue la cara, reduce ruido y desenfoca el fondo.
@@ -46,6 +49,7 @@ enum VideoProcessor {
 
     static func process(input: URL,
                         options: ProcessOptions,
+                        gyro: [GyroSample] = [],
                         progress: @escaping (Double) -> Void) async throws -> URL {
         let asset = AVURLAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -63,16 +67,23 @@ enum VideoProcessor {
         var times: [Double] = [0]
         var corrections: [Correction] = [Correction()]
         var zoom: CGFloat = 1
+        var rawPath: [CGPoint] = []
+        var rawAngles: [CGFloat] = []
         let analysisShare = options.needsAnalysis ? 0.5 : 0.0
 
         if options.needsAnalysis {
-            let analysis = try analyze(asset: asset, track: track, transform: transform, size: size,
+            var analysis = try analyze(asset: asset, track: track, transform: transform, size: size,
                                        options: options,
                                        total: (options.trim?.duration ?? duration).seconds,
                                        start: (options.trim?.start ?? .zero).seconds) { progress($0 * analysisShare) }
             if analysis.times.count > 1 {
                 times = analysis.times
-                if options.followFace, let faces = analysis.faces, faces.contains(where: { $0 != nil }) {
+                rawPath = analysis.path
+                rawAngles = analysis.angles
+                if options.movesFrame { useGyro(gyro, in: &analysis) }
+                if !options.movesFrame {
+                    corrections = [Correction](repeating: Correction(), count: times.count)
+                } else if options.followFace, let faces = analysis.faces, faces.contains(where: { $0 != nil }) {
                     corrections = followFace(analysis, faces: faces, size: size)
                     zoom = faceParams.zoom
                 } else {
@@ -90,6 +101,8 @@ enum VideoProcessor {
         let finalZoom = zoom
         let finalTimes = times
         let finalCorrections = corrections
+        let path = rawPath, angles = rawAngles
+        let temporal = denoise && path.count > 1 ? TemporalDenoiser() : nil
 
         let composition = try await AVMutableVideoComposition.videoComposition(with: asset) { request in
             let src = request.sourceImage
@@ -97,8 +110,15 @@ enum VideoProcessor {
             var img = src
 
             if denoise {
+                if let temporal {
+                    let frame = nearestIndex(finalTimes, request.compositionTime.seconds)
+                    img = temporal.process(img, frame: frame) { from, to in
+                        (x: path[to].x - path[from].x, y: path[to].y - path[from].y, angle: angles[to] - angles[from])
+                    }
+                }
+                // Con varios fotogramas combinados basta un repaso suave, que respeta más el detalle.
                 img = img.applyingFilter("CINoiseReduction", parameters: [
-                    "inputNoiseLevel": 0.035, "inputSharpness": 0.45
+                    "inputNoiseLevel": temporal == nil ? 0.035 : 0.015, "inputSharpness": 0.4
                 ])
                 img = img.applyingFilter("CIHighlightShadowAdjust", parameters: [
                     "inputShadowAmount": 0.35, "inputHighlightAmount": 1.0
@@ -268,9 +288,6 @@ enum VideoProcessor {
         var faces: [CGPoint?]?        // centro de la cara en cada fotograma
     }
 
-    /// Cuánto se reduce la miniatura fina para la primera búsqueda, rápida y aproximada.
-    private static let coarseFactor = 4
-
     private static func analyze(asset: AVAsset, track: AVAssetTrack, transform: CGAffineTransform,
                                 size: CGSize, options: ProcessOptions, total: Double, start: Double,
                                 progress: (Double) -> Void) throws -> Analysis {
@@ -285,7 +302,7 @@ enum VideoProcessor {
         guard reader.startReading() else { throw Failure(errorDescription: "No se puede leer el vídeo") }
 
         let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
-        let f = coarseFactor
+        let f = MotionEstimator.coarseFactor
         let w = size.width >= size.height ? 640 : 480
         let h = max(192, Int((CGFloat(w) * size.height / size.width).rounded()) / f * f)
         let cw = w / f, ch = h / f
@@ -350,12 +367,12 @@ enum VideoProcessor {
                                bounds: CGRect(x: 0, y: 0, width: w, height: h),
                                format: .L8, colorSpace: nil)
                 }
-                let coarse = shrink(buffer, w: w, h: h)
+                let coarse = MotionEstimator.shrink(buffer, w: w, h: h)
                 if let prev {
-                    let l0 = blockMatch(prevCoarse, coarse, w: cw, h: ch, x0: 0, x1: coarseRegion)
-                    let r0 = blockMatch(prevCoarse, coarse, w: cw, h: ch, x0: cw - coarseRegion, x1: cw)
-                    let left = refine(prev, buffer, w: w, h: h, x0: 0, x1: regionWidth, guess: l0)
-                    let right = refine(prev, buffer, w: w, h: h, x0: w - regionWidth, x1: w, guess: r0)
+                    let l0 = MotionEstimator.blockMatch(prevCoarse, coarse, w: cw, h: ch, x0: 0, x1: coarseRegion)
+                    let r0 = MotionEstimator.blockMatch(prevCoarse, coarse, w: cw, h: ch, x0: cw - coarseRegion, x1: cw)
+                    let left = MotionEstimator.refine(prev, buffer, w: w, h: h, x0: 0, x1: regionWidth, guess: l0)
+                    let right = MotionEstimator.refine(prev, buffer, w: w, h: h, x0: w - regionWidth, x1: w, guess: r0)
                     let yLeft = left.y * pxY * rowSign
                     let yRight = right.y * pxY * rowSign
                     cum.x += (left.x + right.x) / 2 * pxX
@@ -392,142 +409,14 @@ enum VideoProcessor {
         return px[0] > px[1]
     }
 
-    /// Busca el desplazamiento (dx, dy) con el que el contenido de `a` aparece en `b`,
-    /// mirando solo las columnas x0..<x1.
-    private static func blockMatch(_ a: [UInt8], _ b: [UInt8], w: Int, h: Int, x0: Int, x1: Int) -> (Int, Int) {
-        let range = 12
-        let margin = range + 2
-        let xs = max(x0, margin), xe = min(x1, w - margin)
-        guard xe - xs > 8, h > 2 * margin + 8 else { return (0, 0) }
-        var best = (0, 0)
-        var bestCost = Int.max
-        a.withUnsafeBufferPointer { pa in
-            b.withUnsafeBufferPointer { pb in
-                for dy in -range...range {
-                    for dx in -range...range {
-                        var cost = 0
-                        var y = margin
-                        while y < h - margin {
-                            let rowA = y * w
-                            let rowB = (y + dy) * w + dx
-                            var x = xs
-                            while x < xe {
-                                let d = Int(pa[rowA + x]) - Int(pb[rowB + x])
-                                cost += d < 0 ? -d : d
-                                x += 2
-                            }
-                            if cost > bestCost { break }
-                            y += 2
-                        }
-                        if cost < bestCost || (cost == bestCost && abs(dx) + abs(dy) < abs(best.0) + abs(best.1)) {
-                            bestCost = cost
-                            best = (dx, dy)
-                        }
-                    }
-                }
-            }
-        }
-        return best
-    }
-
-    /// Reduce la miniatura `coarseFactor` veces haciendo la media de cada bloque.
-    private static func shrink(_ a: [UInt8], w: Int, h: Int) -> [UInt8] {
-        let f = coarseFactor
-        let cw = w / f, ch = h / f
-        var out = [UInt8](repeating: 0, count: cw * ch)
-        a.withUnsafeBufferPointer { pa in
-            for y in 0..<ch {
-                for x in 0..<cw {
-                    var sum = 0
-                    for j in 0..<f {
-                        let row = (y * f + j) * w + x * f
-                        for i in 0..<f { sum += Int(pa[row + i]) }
-                    }
-                    out[y * cw + x] = UInt8(sum / (f * f))
-                }
-            }
-        }
-        return out
-    }
-
-    /// Afina el desplazamiento de `blockMatch` sobre la miniatura fina, hasta fracciones de píxel.
-    /// Sin esta precisión, en 4K el temblor suave no se ve y la corrección va a saltos.
-    private static func refine(_ a: [UInt8], _ b: [UInt8], w: Int, h: Int, x0: Int, x1: Int,
-                               guess: (Int, Int)) -> CGPoint {
-        let gx = guess.0 * coarseFactor, gy = guess.1 * coarseFactor
-        let reach = 5
-        let mx = abs(gx) + reach + 2, my = abs(gy) + reach + 2
-        let xs = max(x0, mx), xe = min(x1, w - mx)
-        let ys = my, ye = h - my
-        guard xe - xs > 16, ye - ys > 16 else { return CGPoint(x: gx, y: gy) }
-
-        return a.withUnsafeBufferPointer { pa in
-            b.withUnsafeBufferPointer { pb in
-                // 1) Mejor píxel entero alrededor de la estimación.
-                var best = (gx, gy)
-                var bestCost = Int.max
-                for dy in (gy - reach)...(gy + reach) {
-                    for dx in (gx - reach)...(gx + reach) {
-                        var cost = 0
-                        var y = ys
-                        while y < ye {
-                            let rowA = y * w
-                            let rowB = (y + dy) * w + dx
-                            var x = xs
-                            while x < xe {
-                                let d = Int(pa[rowA + x]) - Int(pb[rowB + x])
-                                cost += d < 0 ? -d : d
-                                x += 4
-                            }
-                            if cost >= bestCost { break }
-                            y += 4
-                        }
-                        if cost < bestCost {
-                            bestCost = cost
-                            best = (dx, dy)
-                        }
-                    }
-                }
-
-                // 2) Fracción de píxel por mínimos cuadrados (Lucas-Kanade).
-                let (dx, dy) = best
-                var xx = 0.0, yy = 0.0, xy = 0.0, xd = 0.0, yd = 0.0
-                var count = 0
-                var y = ys
-                while y < ye {
-                    let rowA = y * w
-                    let rowB = (y + dy) * w + dx
-                    var x = xs
-                    while x < xe {
-                        let i = rowA + x, j = rowB + x
-                        let d = Int(pa[i]) - Int(pb[j])
-                        // Diferencias muy grandes: algo se mueve dentro de la escena, no la cámara.
-                        if abs(d) <= 40 {
-                            let sumX = Int(pa[i + 1]) - Int(pa[i - 1]) + Int(pb[j + 1]) - Int(pb[j - 1])
-                            let sumY = Int(pa[i + w]) - Int(pa[i - w]) + Int(pb[j + w]) - Int(pb[j - w])
-                            let ix = Double(sumX) / 4, iy = Double(sumY) / 4
-                            xx += ix * ix
-                            yy += iy * iy
-                            xy += ix * iy
-                            xd += ix * Double(d)
-                            yd += iy * Double(d)
-                            count += 1
-                        }
-                        x += 2
-                    }
-                    y += 2
-                }
-                let trace = xx + yy
-                let det = xx * yy - xy * xy
-                // Zona lisa, sin detalle suficiente: se queda con el píxel entero.
-                guard count > 0, trace >= Double(count) * 0.5, det > 0.001 * trace * trace else {
-                    return CGPoint(x: dx, y: dy)
-                }
-                let ux = (yy * xd - xy * yd) / det
-                let uy = (xx * yd - xy * xd) / det
-                return CGPoint(x: Double(dx) + max(-1, min(1, ux)), y: Double(dy) + max(-1, min(1, uy)))
-            }
-        }
+    /// Corrige el movimiento medido en la imagen con el del giroscopio, si los datos encajan.
+    private static func useGyro(_ gyro: [GyroSample], in a: inout Analysis) {
+        guard !gyro.isEmpty else { return }
+        let seen = GyroFusion.Motion(x: a.path.map { Double($0.x) }, y: a.path.map { Double($0.y) },
+                                     angle: a.angles.map { Double($0) })
+        guard let fused = GyroFusion.fuse(times: a.times, motion: seen, gyro: gyro) else { return }
+        a.path = zip(fused.x, fused.y).map { CGPoint(x: $0, y: $1) }
+        a.angles = fused.angle.map { CGFloat($0) }
     }
 
     // MARK: - Suavizado

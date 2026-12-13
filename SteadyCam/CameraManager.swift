@@ -19,6 +19,18 @@ final class CameraManager: NSObject, ObservableObject {
     /// Aviso fijo mientras la cámara está interrumpida o ha fallado.
     @Published var cameraNotice: String?
     @Published var microphoneDenied = false
+    /// Con el modo acción, no hay luz suficiente para una exposición tan corta.
+    @Published var tooDarkForAction = false
+
+    /// Marca de enfoque en el visor.
+    struct FocusMark: Equatable {
+        let id = UUID()
+        var point: CGPoint
+        var locked: Bool
+    }
+    @Published var focusMark: FocusMark?
+    @Published var zoom: CGFloat = 1
+    @Published var maxZoom: CGFloat = 1
 
     private let sessionQueue = DispatchQueue(label: "steadycam.session")
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -46,6 +58,16 @@ final class CameraManager: NSObject, ObservableObject {
     private var observers: [NSObjectProtocol] = []
     /// Reinicios seguidos tras un fallo (solo en sessionQueue), para no insistir sin fin.
     private var restartAttempts = 0
+
+    /// Zoom pedido e identificador del último enfoque (solo en sessionQueue).
+    private var wantedZoom: CGFloat = 1
+    private var focusRequest = UUID()
+    private var lightTimer: Timer?
+
+    private let motionRecorder = MotionRecorder()
+    private var recordingStart: Double = 0
+    /// Si se cambia el zoom al grabar, el giroscopio ya no equivale a los mismos píxeles.
+    private var zoomedWhileRecording = false
 
     override init() {
         super.init()
@@ -80,6 +102,14 @@ final class CameraManager: NSObject, ObservableObject {
         }
         on(UIApplication.didBecomeActiveNotification, nil) { [weak self] _ in
             self?.restartIfNeeded(afterError: false)
+        }
+        on(AVCaptureDevice.subjectAreaDidChangeNotification, nil) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                guard let device = self.videoInput?.device, device.isSubjectAreaChangeMonitoringEnabled,
+                      device.exposureMode != .locked else { return }
+                self.resetFocus(device)
+            }
         }
         // Al conectar o quitar un micrófono se vuelve a elegir la entrada de audio.
         on(AVAudioSession.routeChangeNotification, nil) { [weak self] note in
@@ -182,6 +212,7 @@ final class CameraManager: NSObject, ObservableObject {
                session.canAddInput(input) {
                 session.addInput(input)
                 videoInput = input
+                wantedZoom = 1
                 DispatchQueue.main.async {
                     self.isFront = position == .front
                     self.videoDevice = device
@@ -208,7 +239,11 @@ final class CameraManager: NSObject, ObservableObject {
             session.addOutput(movieOutput)
         }
 
-        if let device = videoInput?.device { applyFormat(c, to: device) }
+        if let device = videoInput?.device {
+            applyFormat(c, to: device)
+            applyZoom(wantedZoom, to: device)
+            resetFocus(device)
+        }
 
         if let conn = movieOutput.connection(with: .video),
            movieOutput.availableVideoCodecTypes.contains(.hevc) {
@@ -218,18 +253,32 @@ final class CameraManager: NSObject, ObservableObject {
         applyStabilization(c)
         if wantsSplit { connectSplit() }
         session.commitConfiguration()
-        DispatchQueue.main.async { self.updatePreviewStabilization() }
+        DispatchQueue.main.async {
+            self.updatePreviewStabilization()
+            self.watchLight(c.action)
+        }
     }
 
-    /// Elige un formato de 8 bits (SDR) con la resolución y fps pedidos y la mejor estabilización.
+    /// Elige el formato con la resolución y fps pedidos (8 bits en SDR, 10 en HDR) y la mejor estabilización.
     private func applyFormat(_ c: CaptureConfig, to device: AVCaptureDevice) {
-        let candidates = device.formats.filter { f in
+        let matching = device.formats.filter { f in
             let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            let fpsOK = f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(c.quality.fps) }
+            return dims.width == c.quality.width && fpsOK
+        }
+        let hdrFormats = !c.hdr ? [] : matching.filter { f in
+            CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                && f.supportedColorSpaces.contains(.HLG_BT2020)
+        }
+        let useHDR = !hdrFormats.isEmpty
+        if c.hdr && !useHDR {
+            DispatchQueue.main.async { self.message = "HDR no disponible en \(c.quality.label): se graba en SDR" }
+        }
+        let candidates = useHDR ? hdrFormats : matching.filter { f in
             let sub = CMFormatDescriptionGetMediaSubType(f.formatDescription)
             let eightBit = sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 || sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            let fpsOK = f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(c.quality.fps) }
-            return dims.width == c.quality.width && eightBit && fpsOK
+            return eightBit
         }
         let fps = c.night ? min(30, c.quality.fps) : c.quality.fps
         let fallback = device.formats.filter { f in
@@ -260,15 +309,26 @@ final class CameraManager: NSObject, ObservableObject {
             let frame = CMTime(value: 1, timescale: CMTimeScale(finalFps))
             device.activeVideoMinFrameDuration = frame
             device.activeVideoMaxFrameDuration = frame
-            if format.isVideoHDRSupported {
+            if useHDR {
+                device.automaticallyAdjustsVideoHDREnabled = true
+            } else if format.isVideoHDRSupported {
                 device.automaticallyAdjustsVideoHDREnabled = false
                 device.isVideoHDREnabled = false
             }
-            if format.supportedColorSpaces.contains(.sRGB) {
+            if useHDR {
+                device.activeColorSpace = .HLG_BT2020
+            } else if format.supportedColorSpaces.contains(.sRGB) {
                 device.activeColorSpace = .sRGB
             }
             if device.isLowLightBoostSupported {
                 device.automaticallyEnablesLowLightBoostWhenAvailable = c.night
+            }
+            // Modo acción: como mucho 1/240 s por fotograma, para que el movimiento no salga borroso.
+            let short = CMTime(value: 1, timescale: 240)
+            if c.action, short >= format.minExposureDuration, short <= format.maxExposureDuration {
+                device.activeMaxExposureDuration = short
+            } else {
+                device.activeMaxExposureDuration = .invalid   // el valor normal del formato
             }
             device.unlockForConfiguration()
         } catch {
@@ -361,6 +421,96 @@ final class CameraManager: NSObject, ObservableObject {
         try? AVAudioSession.sharedInstance().setPreferredInputOrientation(orientation)
     }
 
+    // MARK: - Zoom, enfoque y exposición
+
+    func setZoom(_ value: CGFloat, smooth: Bool = false) {
+        if isRecording || isStartingRecording { zoomedWhileRecording = true }
+        sessionQueue.async {
+            guard let device = self.videoInput?.device else { return }
+            self.applyZoom(value, to: device, smooth: smooth)
+        }
+    }
+
+    private func applyZoom(_ value: CGFloat, to device: AVCaptureDevice, smooth: Bool = false) {
+        let top = min(6, device.maxAvailableVideoZoomFactor)
+        let z = max(max(1, device.minAvailableVideoZoomFactor), min(top, value))
+        wantedZoom = z
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        if smooth {
+            device.ramp(toVideoZoomFactor: z, withRate: 6)
+        } else {
+            if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+            device.videoZoomFactor = z
+        }
+        device.unlockForConfiguration()
+        DispatchQueue.main.async {
+            self.zoom = z
+            self.maxZoom = top
+        }
+    }
+
+    /// Enfoca y mide la luz en el punto tocado. Con `lock`, los deja fijos hasta el siguiente toque.
+    func focus(atLayerPoint point: CGPoint, lock: Bool) {
+        guard let layer = previewLayer else { return }
+        let p = layer.captureDevicePointConverted(fromLayerPoint: point)
+        // Fuera de la imagen (bandas negras) no se hace nada.
+        guard (0...1).contains(p.x), (0...1).contains(p.y) else { return }
+        let mark = FocusMark(point: point, locked: lock)
+        focusMark = mark
+        sessionQueue.async {
+            guard let device = self.videoInput?.device else { return }
+            self.focusRequest = mark.id
+            self.configureFocus(device, at: p, continuous: false)
+            guard lock else { return }
+            // Se deja un momento para que enfoque y mida la luz, y entonces se fija.
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.8) {
+                guard self.focusRequest == mark.id, self.videoInput?.device === device,
+                      (try? device.lockForConfiguration()) != nil else { return }
+                if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+                if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+                device.isSubjectAreaChangeMonitoringEnabled = false
+                device.unlockForConfiguration()
+            }
+        }
+        if !lock {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                if self.focusMark?.id == mark.id { self.focusMark = nil }
+            }
+        }
+    }
+
+    /// Vuelve al enfoque y la exposición automáticos.
+    private func resetFocus(_ device: AVCaptureDevice) {
+        focusRequest = UUID()
+        configureFocus(device, at: CGPoint(x: 0.5, y: 0.5), continuous: true)
+        DispatchQueue.main.async { self.focusMark = nil }
+    }
+
+    private func configureFocus(_ device: AVCaptureDevice, at p: CGPoint, continuous: Bool) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = p }
+        let focusMode: AVCaptureDevice.FocusMode = continuous ? .continuousAutoFocus : .autoFocus
+        if device.isFocusModeSupported(focusMode) { device.focusMode = focusMode }
+        if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = p }
+        if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+        // Si la escena cambia mucho tras un toque, se vuelve al automático (al bloquear, no).
+        device.isSubjectAreaChangeMonitoringEnabled = !continuous
+        device.unlockForConfiguration()
+    }
+
+    /// Avisa si con el modo acción la imagen sale demasiado oscura.
+    private func watchLight(_ on: Bool) {
+        lightTimer?.invalidate()
+        lightTimer = nil
+        tooDarkForAction = false
+        guard on else { return }
+        lightTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let device = self.videoDevice, device.exposureMode != .locked else { return }
+            let dark = device.exposureTargetOffset < (self.tooDarkForAction ? -0.6 : -1)
+            if dark != self.tooDarkForAction { self.tooDarkForAction = dark }
+        }
+    }
+
     // MARK: - Vista previa
 
     func attach(_ layer: AVCaptureVideoPreviewLayer) {
@@ -451,12 +601,16 @@ final class CameraManager: NSObject, ObservableObject {
         isStartingRecording = true
         pendingPost = post
         pendingKeepOriginal = keepOriginal
+        zoomedWhileRecording = false
+        recordingStart = ProcessInfo.processInfo.systemUptime
+        if post?.movesFrame == true { motionRecorder.start() }
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         sessionQueue.async {
             guard self.session.isRunning, !self.movieOutput.isRecording,
                   self.movieOutput.connection(with: .video) != nil else {
                 DispatchQueue.main.async {
                     self.isStartingRecording = false
+                    _ = self.motionRecorder.stop(recordingStart: 0)
                     self.message = "La cámara aún no está lista"
                 }
                 return
@@ -490,7 +644,9 @@ final class CameraManager: NSObject, ObservableObject {
 
 extension CameraManager: AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        let now = ProcessInfo.processInfo.systemUptime
         DispatchQueue.main.async {
+            self.recordingStart = now
             self.isStartingRecording = false
             self.isRecording = true
             self.startTimer()
@@ -509,6 +665,8 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
             self.stopTimer()
             let post = self.pendingPost
             let keep = self.pendingKeepOriginal
+            let measured = self.motionRecorder.stop(recordingStart: self.recordingStart)
+            let gyro = self.zoomedWhileRecording ? [] : measured
             var usable = finished
             if !usable { usable = await Self.isPlayable(outputFileURL) }
             guard usable else {
@@ -517,7 +675,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 return
             }
             self.processingTask = Task { @MainActor in
-                await self.saveRecording(outputFileURL, post: post, keep: keep)
+                await self.saveRecording(outputFileURL, post: post, keep: keep, gyro: gyro)
             }
         }
     }
@@ -551,7 +709,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
 
     /// La grabación solo se borra cuando ya hay una copia en Fotos. Si no, se recupera al volver a abrir la app.
     @MainActor
-    private func saveRecording(_ outputFileURL: URL, post: ProcessOptions?, keep: Bool) async {
+    private func saveRecording(_ outputFileURL: URL, post: ProcessOptions?, keep: Bool, gyro: [GyroSample]) async {
         var isSafe = false
         defer {
             processingTask = nil
@@ -575,7 +733,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         }
         let result: URL
         do {
-            result = try await VideoProcessor.process(input: outputFileURL, options: post) { value in
+            result = try await VideoProcessor.process(input: outputFileURL, options: post, gyro: gyro) { value in
                 Task { @MainActor in
                     // Un aviso que llega tarde no debe volver a mostrar la pantalla de progreso.
                     guard self.processingProgress != nil else { return }

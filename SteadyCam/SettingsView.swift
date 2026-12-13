@@ -27,21 +27,23 @@ struct SettingsView: View {
                     } label: {
                         Label("Estabilización", systemImage: "gyroscope")
                     }
+                    Toggle(isOn: $settings.hdr) { Label("Grabar en HDR", systemImage: "sun.max") }
                 } header: {
                     Text("Vídeo")
                 } footer: {
-                    Text("\(settings.strength.label): \(settings.strength.detail). Los vídeos se guardan en HEVC (SDR) en el carrete.")
+                    Text("\(settings.strength.label): \(settings.strength.detail). HDR: mejores cielos y contraluces, aunque en pantallas sin HDR los colores pueden verse distintos.")
                 }
 
                 Section {
                     Toggle(isOn: $settings.nightMode) { Label("Modo noche", systemImage: "moon.stars") }
+                    Toggle(isOn: $settings.actionMode) { Label("Modo acción", systemImage: "bolt") }
                     Toggle(isOn: $settings.backgroundBlur) { Label("Desenfocar fondo", systemImage: "camera.aperture") }
                     Toggle(isOn: $settings.selfieFollow) { Label("Selfie: seguir mi cara", systemImage: "person.crop.square") }
                     Toggle(isOn: $settings.keepOriginal) { Label("Guardar también el original", systemImage: "doc.on.doc") }
                 } header: {
                     Text("Mejoras")
                 } footer: {
-                    Text("Modo noche: reduce el grano y aclara las sombras (graba a 30 fps como máximo). Desenfocar fondo: separa a la persona del fondo al guardar. Con la cámara frontal el vídeo se estabiliza por software y, si quieres, mantiene tu cara centrada. Estas mejoras se aplican al terminar de grabar y tardan unos segundos.")
+                    Text("Modo noche: combina varios fotogramas para reducir el grano y aclara las sombras (graba a 30 fps como máximo). Modo acción: fotogramas más nítidos en movimiento; úsalo de día, porque con luz artificial puede oscurecer o parpadear. Desenfocar fondo: separa a la persona del fondo al guardar. Con la cámara frontal el vídeo se estabiliza por software y, si quieres, mantiene tu cara centrada. Salvo el modo acción, estas mejoras se aplican al terminar de grabar y tardan un rato.")
                 }
 
                 Section {

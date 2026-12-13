@@ -2,7 +2,7 @@ name: Compilar SteadyCam
 
 on:
   push:
-    branches: [main]
+    branches: [main, mejoras]
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,12 @@ jobs:
           echo "Usando $X"
           sudo xcode-select -s "$X"
           xcodebuild -version
+
+      - name: Probar el procesado
+        run: |
+          swiftc -O SteadyCam/MotionEstimator.swift SteadyCam/GyroFusion.swift \
+            SteadyCam/TemporalDenoiser.swift Pruebas/main.swift -o pruebas
+          ./pruebas
 
       - name: Instalar XcodeGen
         run: brew install xcodegen
@@ -53,6 +59,7 @@ jobs:
           path: SteadyCam.ipa
 
       - name: Publicar en Releases
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

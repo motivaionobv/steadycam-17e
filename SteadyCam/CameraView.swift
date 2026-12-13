@@ -22,6 +22,14 @@ struct RootView: View {
             if settings.showGrid { GridOverlay().allowsHitTesting(false) }
             if settings.showLevel { LevelIndicator().allowsHitTesting(false) }
 
+            if let mark = camera.focusMark {
+                FocusMarkView(locked: mark.locked)
+                    .position(mark.point)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .id(mark.id)
+            }
+
             VStack(spacing: 0) {
                 topBar
                 HStack {
@@ -40,6 +48,8 @@ struct RootView: View {
                         NoticeView(text: "Sin micrófono: grabarás sin sonido. Toca para activarlo", icon: "mic.slash.fill")
                     }
                     .disabled(camera.isRecording)
+                } else if camera.tooDarkForAction {
+                    NoticeView(text: "Poca luz para el modo acción: el vídeo saldrá oscuro", icon: "bolt.slash.fill")
                 }
                 if let message = camera.message {
                     Text(message)
@@ -57,6 +67,7 @@ struct RootView: View {
                             withAnimation { camera.message = nil }
                         }
                 }
+                if camera.maxZoom >= 2 { zoomBar }
                 bottomBar
             }
 
@@ -137,6 +148,11 @@ struct RootView: View {
                 Haptics.tap(settings.haptics, style: .light)
                 camera.message = settings.nightMode ? "Modo noche: menos grano (máx. 30 fps)" : "Modo noche desactivado"
             }
+            SideToggle(icon: "bolt.fill", label: "Acción", isOn: settings.actionMode, rotation: rotation.degrees) {
+                settings.actionMode.toggle()
+                Haptics.tap(settings.haptics, style: .light)
+                camera.message = settings.actionMode ? "Modo acción: más nítido en movimiento, con buena luz" : "Modo acción desactivado"
+            }
             SideToggle(icon: "camera.aperture", label: "Fondo", isOn: settings.backgroundBlur, rotation: rotation.degrees) {
                 settings.backgroundBlur.toggle()
                 Haptics.tap(settings.haptics, style: .light)
@@ -144,6 +160,36 @@ struct RootView: View {
             }
         }
         .disabled(camera.isRecording || camera.processingProgress != nil)
+    }
+
+    // MARK: Zoom
+
+    private var zoomBar: some View {
+        HStack(spacing: 8) {
+            ForEach([1, 2, 3].filter { CGFloat($0) <= camera.maxZoom }, id: \.self) { step in
+                let value = CGFloat(step)
+                // El botón activo muestra el zoom exacto (por ejemplo 2,4×).
+                let active = camera.zoom >= value && (camera.zoom < value + 1 || step == 3)
+                Button {
+                    Haptics.tap(settings.haptics, style: .light)
+                    camera.setZoom(value, smooth: true)
+                } label: {
+                    Text(active ? Self.zoomText(camera.zoom) : "\(step)")
+                        .font(.caption.weight(.bold)).monospacedDigit()
+                        .foregroundStyle(active ? Theme.accent : .white)
+                        .frame(width: active ? 42 : 32, height: 32)
+                        .background(.black.opacity(0.5), in: Capsule())
+                        .uprightRotation(rotation.degrees)
+                }
+                .accessibilityLabel("Zoom \(step)")
+            }
+        }
+        .padding(.bottom, 6)
+    }
+
+    private static func zoomText(_ z: CGFloat) -> String {
+        let rounded = (Double(z) * 10).rounded() / 10
+        return rounded.formatted(.number.precision(.fractionLength(0...1))) + "×"
     }
 
     // MARK: Barra inferior
@@ -245,6 +291,31 @@ struct SplitOverlay: View {
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(.black.opacity(0.45), in: Capsule())
             .uprightRotation(rotation)
+    }
+}
+
+/// Recuadro que indica dónde se ha enfocado.
+struct FocusMarkView: View {
+    let locked: Bool
+    @State private var small = false
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .stroke(Theme.accent, lineWidth: 1.5)
+            .frame(width: 74, height: 74)
+            .scaleEffect(small ? 1 : 1.35)
+            .overlay(alignment: .top) {
+                if locked {
+                    Label("Bloqueado", systemImage: "lock.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Theme.accent, in: Capsule())
+                        .fixedSize()
+                        .offset(y: -30)
+                }
+            }
+            .onAppear { withAnimation(.easeOut(duration: 0.2)) { small = true } }
     }
 }
 
@@ -449,12 +520,41 @@ struct CameraPreview: UIViewRepresentable {
     let camera: CameraManager
     let split: Bool
 
+    func makeCoordinator() -> Coordinator { Coordinator(camera) }
+
+    /// Gestos del visor: tocar enfoca, mantener pulsado bloquea y pellizcar hace zoom.
+    @MainActor
+    final class Coordinator: NSObject {
+        private let camera: CameraManager
+        private var startZoom: CGFloat = 1
+
+        init(_ camera: CameraManager) { self.camera = camera }
+
+        @objc func tap(_ g: UITapGestureRecognizer) {
+            camera.focus(atLayerPoint: g.location(in: g.view), lock: false)
+        }
+
+        @objc func hold(_ g: UILongPressGestureRecognizer) {
+            guard g.state == .began else { return }
+            camera.focus(atLayerPoint: g.location(in: g.view), lock: true)
+        }
+
+        @objc func pinch(_ g: UIPinchGestureRecognizer) {
+            if g.state == .began { startZoom = camera.zoom }
+            if g.state == .began || g.state == .changed { camera.setZoom(startZoom * g.scale) }
+        }
+    }
+
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
         view.backgroundColor = .black
         view.previewLayer.session = camera.session
         view.previewLayer.videoGravity = .resizeAspect
         view.setupSplit(session: camera.session)
+        let gestures = context.coordinator
+        view.addGestureRecognizer(UITapGestureRecognizer(target: gestures, action: #selector(Coordinator.tap(_:))))
+        view.addGestureRecognizer(UILongPressGestureRecognizer(target: gestures, action: #selector(Coordinator.hold(_:))))
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: gestures, action: #selector(Coordinator.pinch(_:))))
         camera.attach(view.previewLayer)
         camera.attachSplit(view.splitLayer)
         return view

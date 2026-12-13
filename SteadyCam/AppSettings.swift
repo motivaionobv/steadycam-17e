@@ -49,6 +49,7 @@ final class AppSettings: ObservableObject {
     @Published var quality = VideoQuality(rawValue: AppSettings.d.string(forKey: "quality") ?? "") ?? .uhd30 {
         didSet { Self.d.set(quality.rawValue, forKey: "quality") }
     }
+    @Published var hdr = AppSettings.bool("hdr", false) { didSet { Self.d.set(hdr, forKey: "hdr") } }
 
     // Audio
     @Published var stereo = AppSettings.bool("stereo", true) { didSet { Self.d.set(stereo, forKey: "stereo") } }
@@ -57,7 +58,14 @@ final class AppSettings: ObservableObject {
 
     // Mejoras de cámara
     @Published var frontCamera = AppSettings.bool("frontCamera", false) { didSet { Self.d.set(frontCamera, forKey: "frontCamera") } }
-    @Published var nightMode = AppSettings.bool("nightMode", false) { didSet { Self.d.set(nightMode, forKey: "nightMode") } }
+    @Published var nightMode = AppSettings.bool("nightMode", false) { didSet {
+        Self.d.set(nightMode, forKey: "nightMode")
+        if nightMode { actionMode = false }   // piden lo contrario: más luz o menos tiempo de exposición
+    } }
+    @Published var actionMode = AppSettings.bool("actionMode", false) { didSet {
+        Self.d.set(actionMode, forKey: "actionMode")
+        if actionMode { nightMode = false }
+    } }
     @Published var backgroundBlur = AppSettings.bool("backgroundBlur", false) { didSet { Self.d.set(backgroundBlur, forKey: "backgroundBlur") } }
     @Published var selfieFollow = AppSettings.bool("selfieFollow", true) { didSet { Self.d.set(selfieFollow, forKey: "selfieFollow") } }
     @Published var keepOriginal = AppSettings.bool("keepOriginal", false) { didSet { Self.d.set(keepOriginal, forKey: "keepOriginal") } }
@@ -66,7 +74,7 @@ final class AppSettings: ObservableObject {
     var captureConfig: CaptureConfig {
         CaptureConfig(quality: quality, strength: strength, stereo: stereo,
                       windReduction: windReduction, externalMic: externalMic,
-                      front: frontCamera, night: nightMode)
+                      front: frontCamera, night: nightMode, action: actionMode, hdr: hdr)
     }
 
     /// Mejoras por software que se aplican al terminar de grabar (nil si no hace falta ninguna).
@@ -93,4 +101,6 @@ struct CaptureConfig: Equatable {
     var externalMic: Bool
     var front: Bool
     var night: Bool
+    var action: Bool
+    var hdr: Bool
 }
