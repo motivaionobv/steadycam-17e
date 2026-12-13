@@ -24,8 +24,8 @@ jobs:
       - name: Probar el procesado
         run: |
           swiftc -O SteadyCam/MotionEstimator.swift SteadyCam/GyroFusion.swift \
-            SteadyCam/TemporalDenoiser.swift Pruebas/main.swift -o pruebas
-          ./pruebas
+            SteadyCam/TemporalDenoiser.swift Pruebas/main.swift -o "$RUNNER_TEMP/probar"
+          "$RUNNER_TEMP/probar"
 
       - name: Instalar XcodeGen
         run: brew install xcodegen
